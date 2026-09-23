@@ -1,0 +1,254 @@
+#!/usr/bin/env bash
+#
+# claude-sandbox — run Claude Code interactively inside an ephemeral container.
+#
+#   * $PWD is mounted at /projects/<name>; that stable in-container path is what
+#     makes session history (and therefore --resume) survive across containers.
+#   * The container runs as the calling user's uid:gid, so files it writes into
+#     mounted projects stay owned by you on the host.
+#   * The container itself is --rm and holds no state. Everything persistent
+#     lives in the host's ~/.claude and ~/.claude.json, which are bind-mounted in.
+
+set -euo pipefail
+
+SELF="$(readlink -f "${BASH_SOURCE[0]}")"
+SCRIPT_DIR="$(dirname "$SELF")"
+PROG="$(basename "$SELF")"
+
+IMAGE="${CLAUDE_SANDBOX_IMAGE:-claude-sandbox:latest}"
+NET="${CLAUDE_SANDBOX_NET:-bridge}"
+CONFIG_DIR="${CLAUDE_SANDBOX_CONFIG_DIR:-$HOME/.claude}"
+CONFIG_JSON="${CLAUDE_SANDBOX_CONFIG_JSON:-$HOME/.claude.json}"
+
+CONTAINER_HOME=/home/claude
+PROJECT_ROOT=/projects
+
+do_build=0
+run_after_build=1
+yolo=0
+use_shell=0
+workdir_name=""
+
+declare -a extra_mounts=()   # host_path:name pairs
+declare -a env_flags=()
+declare -a claude_args=()
+declare -a docker_extra=()
+
+die() { printf '%s: %s\n' "$PROG" "$*" >&2; exit 1; }
+warn() { printf '%s: %s\n' "$PROG" "$*" >&2; }
+
+usage() {
+  cat <<EOF
+Usage: $PROG [sandbox options] [claude args...]
+
+Runs Claude Code in an ephemeral Docker container. The current directory is
+mounted at $PROJECT_ROOT/<name> and becomes the working directory.
+
+Sandbox options:
+  -m, --mount DIR[:NAME]  Also mount DIR at $PROJECT_ROOT/NAME (default NAME =
+                          basename of DIR). Repeatable. Each extra mount is
+                          passed to claude as --add-dir.
+  -w, --workdir NAME      Name for the \$PWD mount (default: basename \$PWD).
+                          This name is the session-history key — change it and
+                          --resume no longer sees the old sessions.
+      --yolo              Add --dangerously-skip-permissions.
+      --shell             Start an interactive bash shell instead of claude.
+  -e, --env VAR[=VALUE]   Pass an environment variable through. Repeatable.
+      --net MODE          Docker network mode (default: $NET; e.g. none).
+      --image TAG         Image to use (default: $IMAGE).
+      --build             (Re)build the image before running. Use this to
+                          update Claude Code — the image is the update unit.
+      --no-run            With --build: build only, do not run.
+      --docker-arg ARG    Extra raw argument for 'docker run'. Repeatable.
+  -h, --help              This help.
+
+Everything else is forwarded verbatim to claude, so these work as expected:
+  $PROG --resume
+  $PROG -c
+  $PROG -p 'summarise this repo'
+Use -- to stop sandbox option parsing and forward the rest untouched.
+
+Environment:
+  CLAUDE_SANDBOX_IMAGE, CLAUDE_SANDBOX_NET,
+  CLAUDE_SANDBOX_CONFIG_DIR, CLAUDE_SANDBOX_CONFIG_JSON
+EOF
+}
+
+# --- argument parsing ------------------------------------------------------
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -m|--mount)
+      [[ $# -ge 2 ]] || die "$1 requires an argument"
+      extra_mounts+=("$2"); shift 2 ;;
+    --mount=*)   extra_mounts+=("${1#*=}"); shift ;;
+    -w|--workdir)
+      [[ $# -ge 2 ]] || die "$1 requires an argument"
+      workdir_name="$2"; shift 2 ;;
+    --workdir=*) workdir_name="${1#*=}"; shift ;;
+    -e|--env)
+      [[ $# -ge 2 ]] || die "$1 requires an argument"
+      env_flags+=(-e "$2"); shift 2 ;;
+    --env=*)     env_flags+=(-e "${1#*=}"); shift ;;
+    --net)
+      [[ $# -ge 2 ]] || die "$1 requires an argument"
+      NET="$2"; shift 2 ;;
+    --net=*)     NET="${1#*=}"; shift ;;
+    --image)
+      [[ $# -ge 2 ]] || die "$1 requires an argument"
+      IMAGE="$2"; shift 2 ;;
+    --image=*)   IMAGE="${1#*=}"; shift ;;
+    --docker-arg)
+      [[ $# -ge 2 ]] || die "$1 requires an argument"
+      docker_extra+=("$2"); shift 2 ;;
+    --docker-arg=*) docker_extra+=("${1#*=}"); shift ;;
+    --yolo)      yolo=1; shift ;;
+    --shell)     use_shell=1; shift ;;
+    --build)     do_build=1; shift ;;
+    --no-run)    run_after_build=0; shift ;;
+    -h|--help)   usage; exit 0 ;;
+    --)          shift; claude_args+=("$@"); break ;;
+    *)           claude_args+=("$1"); shift ;;
+  esac
+done
+
+command -v docker >/dev/null 2>&1 || die "docker not found in PATH"
+
+# --- image -----------------------------------------------------------------
+HOST_UID="$(id -u)"
+HOST_GID="$(id -g)"
+
+if [[ $do_build -eq 0 ]] && ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
+  printf '%s: image %s not found, building it (this takes a few minutes)\n' "$PROG" "$IMAGE" >&2
+  do_build=1
+fi
+
+if [[ $do_build -eq 1 ]]; then
+  [[ -f "$SCRIPT_DIR/Dockerfile" ]] || die "no Dockerfile next to $SELF"
+  docker build \
+    --build-arg "UID=$HOST_UID" \
+    --build-arg "GID=$HOST_GID" \
+    -t "$IMAGE" \
+    "$SCRIPT_DIR"
+  [[ $run_after_build -eq 1 ]] || exit 0
+fi
+
+label() { docker image inspect -f "{{index .Config.Labels \"$1\"}}" "$IMAGE" 2>/dev/null || true; }
+img_uid="$(label sandbox.uid)"
+img_gid="$(label sandbox.gid)"
+if [[ -n "$img_uid" && ( "$img_uid" != "$HOST_UID" || "$img_gid" != "$HOST_GID" ) ]]; then
+  warn "image $IMAGE was built for ${img_uid}:${img_gid} but you are ${HOST_UID}:${HOST_GID};"
+  warn "files stay correctly owned, but the container user will be unnamed."
+  warn "run '$PROG --build' to rebuild for your ids."
+fi
+
+# --- mounts ----------------------------------------------------------------
+sanitize() {
+  # Container path component: keep it boring and filesystem-safe.
+  local s="${1//[^A-Za-z0-9._-]/-}"
+  s="${s#-}"; s="${s#.}"
+  [[ -n "$s" ]] || s=project
+  printf '%s' "$s"
+}
+
+declare -a mount_flags=()
+declare -A used_names=()
+
+host_pwd="$(pwd -P)"
+[[ -n "$workdir_name" ]] || workdir_name="$(basename "$host_pwd")"
+workdir_name="$(sanitize "$workdir_name")"
+used_names["$workdir_name"]="$host_pwd"
+mount_flags+=(-v "$host_pwd:$PROJECT_ROOT/$workdir_name")
+
+declare -a add_dir_args=()
+for spec in ${extra_mounts[@]+"${extra_mounts[@]}"}; do
+  name=""
+  path="$spec"
+  # Split on the LAST colon, so absolute paths with no name still work.
+  if [[ "$spec" == *:* ]]; then
+    candidate_name="${spec##*:}"
+    candidate_path="${spec%:*}"
+    if [[ -n "$candidate_name" && -n "$candidate_path" && "$candidate_name" != */* ]]; then
+      path="$candidate_path"
+      name="$candidate_name"
+    fi
+  fi
+  path="${path/#\~/$HOME}"
+  [[ -e "$path" ]] || die "mount source does not exist: $path"
+  path="$(readlink -f "$path")"
+  [[ -d "$path" ]] || die "mount source is not a directory: $path"
+  [[ -n "$name" ]] || name="$(basename "$path")"
+  name="$(sanitize "$name")"
+  if [[ -n "${used_names[$name]+x}" ]]; then
+    die "mount name '$name' is already used by ${used_names[$name]} — disambiguate with -m $path:OTHERNAME"
+  fi
+  used_names["$name"]="$path"
+  mount_flags+=(-v "$path:$PROJECT_ROOT/$name")
+  add_dir_args+=(--add-dir "$PROJECT_ROOT/$name")
+done
+
+# --- persistent Claude Code state -----------------------------------------
+# Bind-mounting a missing source makes Docker create a directory, which would
+# break .claude.json, so make sure both exist with the right type first.
+mkdir -p "$CONFIG_DIR"
+[[ -e "$CONFIG_JSON" ]] || printf '{}\n' > "$CONFIG_JSON"
+[[ -f "$CONFIG_JSON" ]] || die "$CONFIG_JSON exists but is not a regular file"
+
+mount_flags+=(-v "$CONFIG_DIR:$CONTAINER_HOME/.claude")
+mount_flags+=(-v "$CONFIG_JSON:$CONTAINER_HOME/.claude.json")
+
+# --- host conveniences -----------------------------------------------------
+[[ -f "$HOME/.gitconfig" ]] && mount_flags+=(-v "$HOME/.gitconfig:$CONTAINER_HOME/.gitconfig:ro")
+[[ -e /etc/localtime ]] && mount_flags+=(-v "/etc/localtime:/etc/localtime:ro")
+
+# A [user] block reached through `includeIf "gitdir:..."` cannot match inside the
+# container, where repos live under /projects. Resolve the identity the host
+# would actually use for this directory and forward it instead. Override with
+# -e GIT_AUTHOR_NAME=... if you want a different one.
+git_id() { git -C "$host_pwd" config --get "$1" 2>/dev/null || true; }
+git_name="$(git_id user.name)"
+git_email="$(git_id user.email)"
+if [[ -n "$git_name" ]]; then
+  env_flags+=(-e "GIT_AUTHOR_NAME=$git_name" -e "GIT_COMMITTER_NAME=$git_name")
+fi
+if [[ -n "$git_email" ]]; then
+  env_flags+=(-e "GIT_AUTHOR_EMAIL=$git_email" -e "GIT_COMMITTER_EMAIL=$git_email")
+fi
+
+if [[ -n "${SSH_AUTH_SOCK:-}" && -S "${SSH_AUTH_SOCK}" ]]; then
+  mount_flags+=(-v "$SSH_AUTH_SOCK:/ssh-agent")
+  env_flags+=(-e SSH_AUTH_SOCK=/ssh-agent)
+fi
+
+for v in TERM COLORTERM TZ; do
+  [[ -n "${!v:-}" ]] && env_flags+=(-e "$v=${!v}")
+done
+
+# --- command ---------------------------------------------------------------
+declare -a cmd=()
+if [[ $use_shell -eq 1 ]]; then
+  cmd=(bash -l)
+else
+  cmd=(claude)
+  [[ $yolo -eq 1 ]] && cmd+=(--dangerously-skip-permissions)
+  cmd+=(${add_dir_args[@]+"${add_dir_args[@]}"})
+  cmd+=(${claude_args[@]+"${claude_args[@]}"})
+fi
+
+# Always keep stdin attached (so `echo cmd | $PROG --shell` works), but only
+# allocate a TTY when we actually have one (so `$PROG -p ... | jq` works too).
+declare -a tty_flags=(-i)
+[[ -t 0 && -t 1 ]] && tty_flags+=(-t)
+
+exec docker run --rm --init \
+  "${tty_flags[@]}" \
+  --user "$HOST_UID:$HOST_GID" \
+  --hostname claude-sandbox \
+  --name "claude-sandbox-${workdir_name}-$$" \
+  --network "$NET" \
+  -e "HOME=$CONTAINER_HOME" \
+  -w "$PROJECT_ROOT/$workdir_name" \
+  "${mount_flags[@]}" \
+  ${env_flags[@]+"${env_flags[@]}"} \
+  ${docker_extra[@]+"${docker_extra[@]}"} \
+  "$IMAGE" \
+  "${cmd[@]}"
