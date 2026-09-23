@@ -8,6 +8,8 @@ Run Claude Code inside a throwaway Docker container, without it feeling like one
 - Containers are `--rm` and store nothing. All state lives in the host's `~/.claude` and
   `~/.claude.json`, which are bind-mounted in — so `claude-sandbox --resume` works across containers,
   and you never have to log in again inside one.
+- **No git credential is forwarded**, so the sandbox cannot push. Review the diff on the host and
+  push from there, or pass `--git` to hand it the ssh agent.
 - Extra directories can be mounted alongside the project with `-m`.
 - Or skip the checkout entirely: give it a **git URL** and it clones the repo into a persistent
   *instance* and works there — `claude-sandbox git@github.com:me/app.git`.
@@ -55,6 +57,7 @@ flag works. Use `--` to stop launcher parsing explicitly.
 |---|---|
 | `-m, --mount DIR[:NAME]` | Also mount `DIR` at `/projects/NAME` (default `NAME` = basename). Repeatable. Each extra mount is passed to Claude as `--add-dir`. |
 | `-w, --workdir NAME` | Name for the `$PWD` mount (default: basename of `$PWD`). |
+| `--git` | Forward `$SSH_AUTH_SOCK`, letting the sandbox reach git remotes. Off by default — see [No remote writes by default](#no-remote-writes-by-default). |
 | `--yolo` | Add `--dangerously-skip-permissions`. |
 | `--shell` | Start `bash -l` instead of `claude`. |
 | `-e, --env VAR[=VALUE]` | Pass an environment variable through. Repeatable. |
@@ -89,6 +92,49 @@ claude-sandbox -m ~/Documents/code/shared-lib -m ~/notes:docs
 gives you `/projects/shared-lib` and `/projects/docs` next to the project, both already added to
 Claude's allowed directories. Two mounts that would land on the same name are rejected rather than
 silently merged — disambiguate with `:NAME`.
+
+## No remote writes by default
+
+`$SSH_AUTH_SOCK` is not forwarded unless you ask for it with `--git`. Without it there is no
+credential in the container at all — `~/.git-credentials` and `~/.config/gh` are not mounted, so the
+`store` and `gh` helpers your `~/.gitconfig` names find nothing to hand over. Pushing is not
+blocked, it is simply impossible: nothing in there can authenticate.
+
+That is the point of putting the boundary here rather than anywhere more convenient. A `pre-push`
+hook loses to `--no-verify`, a `remote.pushurl` loses to `git push <url> HEAD`, and a deny rule in
+`~/.claude/settings.json` loses to the fact that `~/.claude` is a read-write mount (and to
+`--yolo`). Anything with a shell in the container can undo all three. It cannot conjure a key.
+
+So the review gate is real: Claude commits, you read the diff on the host, and you push.
+
+```sh
+claude-sandbox fix-42                       # works, commits, cannot push
+cd ~/.local/share/claude-sandbox/instances/fix-42
+git log -p origin/main..                    # read what it did
+git push
+```
+
+Instances make this the path of least resistance, because cloning and `--pull` already run on the
+host with host git — the normal flow never wanted a credential inside the container.
+
+```sh
+claude-sandbox --pull fix-42                # host git fetches; the sandbox just works on the tree
+```
+
+`--git` forwards the agent again, for when you actually want Claude fetching and pushing:
+
+```sh
+claude-sandbox --git                        # remotes reachable, pushes allowed
+```
+
+It is all-or-nothing on purpose, not an oversight: the agent signs the ssh handshake and never
+learns which git command follows, so "forward it for `fetch` but not for `push`" does not exist. If
+you want reads in the sandbox and writes only outside, give it a credential the *forge* restricts —
+a read-only deploy key or a fine-grained token with `Contents: Read` — in an agent of its own.
+
+Two things this does **not** do. It bans writes to git remotes, not exfiltration: a container with a
+network still has `curl`. Use `--net none` if that is the requirement. And it says nothing about
+what Claude does to the tree you mounted — that is what the commit-then-review step is for.
 
 ## Working on a repo you don't have checked out
 
@@ -174,8 +220,9 @@ image is the update unit — `claude-sandbox --build` pulls the current release.
 ## Host integration
 
 - `~/.gitconfig` is mounted read-only.
-- `$SSH_AUTH_SOCK` is forwarded, so `git push` over SSH works without copying keys in.
-- `~/.ssh/known_hosts` is mounted read-only, so those pushes actually pass host-key verification.
+- `$SSH_AUTH_SOCK` is **not** forwarded unless you pass `--git`, so by default the sandbox cannot
+  reach a remote at all — see [No remote writes by default](#no-remote-writes-by-default).
+- `~/.ssh/known_hosts` is mounted read-only, so `--git` pushes pass host-key verification.
   `~/.ssh/config` is deliberately *not* mounted — it names key files, agents and `ProxyJump` hosts
   that do not exist in the container (which is also why instances are cloned on the host). For a
   host you have never connected to, pass
