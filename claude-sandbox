@@ -4,10 +4,14 @@
 #
 #   * $PWD is mounted at /projects/<name>; that stable in-container path is what
 #     makes session history (and therefore --resume) survive across containers.
+#   * Given a repo URL instead, a persistent clone under $CLAUDE_SANDBOX_INSTANCE_ROOT
+#     is mounted at /projects/<instance-id> and becomes the project. The instance
+#     id is the durable handle: same clone, same session history, new container.
 #   * The container runs as the calling user's uid:gid, so files it writes into
 #     mounted projects stay owned by you on the host.
 #   * The container itself is --rm and holds no state. Everything persistent
-#     lives in the host's ~/.claude and ~/.claude.json, which are bind-mounted in.
+#     lives in the host's ~/.claude, ~/.claude.json and the instance root, which
+#     are bind-mounted in.
 
 set -euo pipefail
 
@@ -19,6 +23,7 @@ IMAGE="${CLAUDE_SANDBOX_IMAGE:-claude-sandbox:latest}"
 NET="${CLAUDE_SANDBOX_NET:-bridge}"
 CONFIG_DIR="${CLAUDE_SANDBOX_CONFIG_DIR:-$HOME/.claude}"
 CONFIG_JSON="${CLAUDE_SANDBOX_CONFIG_JSON:-$HOME/.claude.json}"
+INSTANCE_ROOT="${CLAUDE_SANDBOX_INSTANCE_ROOT:-${XDG_DATA_HOME:-$HOME/.local/share}/claude-sandbox/instances}"
 
 CONTAINER_HOME=/home/claude
 PROJECT_ROOT=/projects
@@ -29,20 +34,193 @@ yolo=0
 use_shell=0
 workdir_name=""
 
+repo_url=""
+repo_branch=""
+instance_id=""
+instance_dir=""
+project_src=""
+do_pull=0
+do_list=0
+rm_instance=""
+force=0
+positional_ok=1   # cleared once anything has been forwarded to claude
+
 declare -a extra_mounts=()   # host_path:name pairs
-declare -a env_flags=()
+declare -a env_flags=()      # user's -e flags
+declare -a auto_env=()       # launcher-derived -e flags; emitted before the user's
 declare -a claude_args=()
 declare -a docker_extra=()
 
 die() { printf '%s: %s\n' "$PROG" "$*" >&2; exit 1; }
 warn() { printf '%s: %s\n' "$PROG" "$*" >&2; }
+info() { printf '%s: %s\n' "$PROG" "$*" >&2; }
+
+# --- helpers ---------------------------------------------------------------
+# Defined up here rather than next to their first use because the argument
+# parser calls them, and bash resolves functions at call time.
+
+sanitize() {
+  # Container path component: keep it boring and filesystem-safe.
+  local s="${1//[^A-Za-z0-9._-]/-}"
+  s="${s#-}"; s="${s#.}"
+  [[ -n "$s" ]] || s=project
+  printf '%s' "$s"
+}
+
+# Ids become a path component, a container-name fragment and the session-history
+# key. Require what sanitize() would leave untouched, starting with an
+# alphanumeric — that also keeps ids from colliding with the .lock and .tmp-*
+# files that live beside them, and rejects the '.' that sanitize('..') returns.
+is_plausible_id() { [[ "$1" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]]; }
+
+# Is this token something `git clone` would accept? Deliberately conservative:
+# every unrecognised token is forwarded to claude verbatim, so a false positive
+# here silently eats somebody's prompt. Flags, prose (anything with whitespace)
+# and plain directories are never URLs.
+is_git_url() {
+  local t="$1" p
+  [[ -n "$t" ]] || return 1
+  case "$t" in
+    -*)            return 1 ;;   # a flag
+    *[[:space:]]*) return 1 ;;   # prose, i.e. a prompt
+    *[[:cntrl:]]*) return 1 ;;
+  esac
+  case "$t" in
+    # scheme://[user@]host[:port]/path. A non-empty path is required so that a
+    # bare 'https://example.com' in a prompt is not read as a repo.
+    ssh://*|git://*|git+ssh://*|https://*|http://*)
+      if [[ "${t#*://}" == */?* ]]; then return 0; fi ;;
+    file://*) return 0 ;;        # always a local repo path
+  esac
+  # scp-like [user@]host:path. The host must be dotted (or localhost) and the
+  # path must look like a repo, so 'TODO:fixme', 'note.txt:42' and 'C:\src'
+  # cannot match.
+  if [[ "$t" =~ ^([A-Za-z0-9._%+-]+@)?(([A-Za-z0-9-]+[.])+[A-Za-z]{2,}|localhost):[^/:].*$ ]]; then
+    p="${t#*:}"
+    if [[ "$p" == */* || "$p" == *.git ]]; then return 0; fi
+  fi
+  # A local path counts only when it is explicitly a bare repo that exists.
+  # Plain directories are what -m and cd are for; cloning one on sight would be
+  # a nasty surprise.
+  if [[ "$t" == *.git && -d "${t/#\~/$HOME}" ]]; then return 0; fi
+  return 1
+}
+
+# URL -> default instance id: the last path component minus .git. The owner is
+# dropped because the id becomes /projects/<id> and the session-history key, and
+# 'acme-webapp' reads worse than 'webapp' everywhere it shows up. Two repos with
+# the same basename are caught by the origin check at clone time, which is where
+# the collision can actually be explained.
+repo_name_from_url() {
+  local u="$1"
+  u="${u%%#*}"; u="${u%%\?*}"                  # fragment, query string
+  while [[ "$u" == */ ]]; do u="${u%/}"; done  # trailing slashes
+  u="${u%.git}"
+  u="${u##*/}"                                 # last path component
+  u="${u##*:}"                                 # scp form with no path: git@h:repo
+  printf '%s' "$u"
+}
+
+# Compare repo URLs by (host, path) so the ssh and https spellings of one repo
+# do not look like a collision.
+repo_key() {
+  local u="$1"
+  u="${u%%#*}"; u="${u%%\?*}"
+  u="${u#*://}"; u="${u#*@}"
+  # Drop an explicit :port so ssh://git@h:22/o/r and git@h:o/r compare equal.
+  if [[ "$u" =~ ^([^/:]+):[0-9]+(/.*)?$ ]]; then
+    u="${BASH_REMATCH[1]}${BASH_REMATCH[2]}"
+  fi
+  u="${u/:/\/}"                                # scp form: host:path -> host/path
+  while [[ "$u" == */ ]]; do u="${u%/}"; done
+  u="${u%.git}"
+  printf '%s' "${u,,}"
+}
+
+instance_exists() { [[ -n "$1" && -e "$INSTANCE_ROOT/$1/.git" ]]; }
+
+# --pull is the only thing allowed to change an existing tree, so it is timid on
+# purpose: fast-forward or nothing, never on top of work in progress. When it
+# refuses, the fix is an ordinary git command in --shell.
+pull_instance() {
+  local dir="$1" git_dir branch remote upstream counts ahead behind state
+  git -C "$dir" rev-parse --is-inside-work-tree >/dev/null 2>&1 \
+    || die "--pull: $dir is not a git work tree"
+  git_dir="$(git -C "$dir" rev-parse --absolute-git-dir)"
+  for state in rebase-merge rebase-apply MERGE_HEAD CHERRY_PICK_HEAD REVERT_HEAD BISECT_LOG; do
+    if [[ -e "$git_dir/$state" ]]; then
+      die "--pull: instance '$instance_id' has an unfinished operation ($state) — sort it out in --shell first"
+    fi
+  done
+  branch="$(git -C "$dir" symbolic-ref --quiet --short HEAD)" \
+    || die "--pull: instance '$instance_id' is on a detached HEAD"
+  # Untracked files deliberately do not block a fast-forward: git already
+  # refuses one that would clobber an untracked file, with a better message.
+  [[ -z "$(git -C "$dir" status --porcelain --untracked-files=no)" ]] \
+    || die "--pull: instance '$instance_id' has uncommitted changes — commit or stash them first"
+  remote="$(git -C "$dir" config --get "branch.$branch.remote" 2>/dev/null || echo origin)"
+  info "fetching $remote in $dir"
+  git -C "$dir" fetch --prune --tags "$remote" || die "--pull: fetch from $remote failed"
+  upstream="$(git -C "$dir" rev-parse --symbolic-full-name --verify --quiet '@{upstream}')" \
+    || die "--pull: branch '$branch' has no upstream to fast-forward from"
+  counts="$(git -C "$dir" rev-list --left-right --count "HEAD...@{upstream}")"
+  ahead="${counts%%[[:space:]]*}"; behind="${counts##*[[:space:]]}"
+  if [[ "$behind" -eq 0 ]]; then
+    info "$branch is already up to date"
+  elif [[ "$ahead" -gt 0 ]]; then
+    die "--pull: '$branch' has diverged from ${upstream#refs/remotes/} ($ahead local, $behind remote) — merge or rebase it yourself"
+  else
+    git -C "$dir" merge --ff-only '@{upstream}' || die "--pull: fast-forward failed"
+  fi
+}
+
+# Instances are just clones in a directory, so listing is a glob. '*/' skips the
+# .tmp-* files that live alongside them, and the .git test skips .locks/.
+list_instances() {
+  local dir id origin branch dirty
+  info "instances in $INSTANCE_ROOT"
+  [[ -d "$INSTANCE_ROOT" ]] || return 0
+  shopt -s nullglob
+  for dir in "$INSTANCE_ROOT"/*/; do
+    dir="${dir%/}"; id="${dir##*/}"
+    [[ -e "$dir/.git" ]] || continue
+    origin="$(git -C "$dir" remote get-url origin 2>/dev/null || echo -)"
+    branch="$(git -C "$dir" symbolic-ref --quiet --short HEAD 2>/dev/null || echo 'detached')"
+    dirty=""
+    [[ -z "$(git -C "$dir" status --porcelain 2>/dev/null)" ]] || dirty=" *"
+    printf '%-24s %-18s %s%s\n' "$id" "$branch" "$origin" "$dirty"
+  done
+  shopt -u nullglob
+}
+
+# Removing an instance throws away a work tree that lives nowhere else, so the
+# bar is: nothing uncommitted, nothing unpushed. --force is the escape hatch.
+remove_instance() {
+  local id="$1" dir unpushed
+  is_plausible_id "$id" || die "not a usable instance id: $id"
+  dir="$INSTANCE_ROOT/$id"
+  [[ -e "$dir/.git" ]] || die "no instance '$id' in $INSTANCE_ROOT"
+  if [[ $force -eq 0 ]]; then
+    [[ -z "$(git -C "$dir" status --porcelain)" ]] \
+      || die "instance '$id' has uncommitted or untracked files — look at $dir, or use --force"
+    unpushed="$(git -C "$dir" log --branches --not --remotes --format=%h -1 2>/dev/null || true)"
+    [[ -z "$unpushed" ]] \
+      || die "instance '$id' has commits that are on no remote — push them, or use --force"
+  fi
+  rm -rf -- "$dir" "$INSTANCE_ROOT/.locks/$id.lock"
+  info "removed $dir"
+  # Session history is keyed by container path and is not ours to delete.
+  info "session history for $PROJECT_ROOT/$id remains in $CONFIG_DIR/projects/-projects-$id"
+}
 
 usage() {
   cat <<EOF
 Usage: $PROG [sandbox options] [claude args...]
+       $PROG [sandbox options] <repo-url> [instance-id] [claude args...]
 
 Runs Claude Code in an ephemeral Docker container. The current directory is
-mounted at $PROJECT_ROOT/<name> and becomes the working directory.
+mounted at $PROJECT_ROOT/<name> and becomes the working directory. Given a repo
+URL, a persistent clone is used as the project instead and \$PWD is not mounted.
 
 Sandbox options:
   -m, --mount DIR[:NAME]  Also mount DIR at $PROJECT_ROOT/NAME (default NAME =
@@ -62,15 +240,37 @@ Sandbox options:
       --docker-arg ARG    Extra raw argument for 'docker run'. Repeatable.
   -h, --help              This help.
 
+Repo instances:
+  <repo-url> [id]         Clone the repo into the instance root and work there.
+                          Default id is the repo name. Running it again reuses
+                          that tree exactly as you left it. The id is also the
+                          session-history key, so --resume works across runs.
+  -i, --instance ID       Select an existing instance unambiguously.
+      --repo URL          Give the repo URL unambiguously (skips detection).
+      --branch NAME       Branch to check out. Initial clone only.
+      --pull              Fetch and fast-forward before starting. Refuses a
+                          dirty, detached or diverged tree.
+      --list-instances    List instances and exit.
+      --rm-instance ID    Delete an instance and exit. Refuses to drop
+                          uncommitted or unpushed work unless --force.
+      --force             With --rm-instance: delete anyway.
+
+Instances are cloned on the host, so your ssh config, known_hosts and credential
+helpers apply — and '--net none' still gets you a populated tree.
+
 Everything else is forwarded verbatim to claude, so these work as expected:
   $PROG --resume
   $PROG -c
   $PROG -p 'summarise this repo'
+Positional arguments are only inspected before the first forwarded one, so
+  $PROG -p 'https://example.com/a/b is down'   # a prompt, not a clone
+  $PROG --model opus                           # 'opus' is never an instance id
 Use -- to stop sandbox option parsing and forward the rest untouched.
 
 Environment:
   CLAUDE_SANDBOX_IMAGE, CLAUDE_SANDBOX_NET,
-  CLAUDE_SANDBOX_CONFIG_DIR, CLAUDE_SANDBOX_CONFIG_JSON
+  CLAUDE_SANDBOX_CONFIG_DIR, CLAUDE_SANDBOX_CONFIG_JSON,
+  CLAUDE_SANDBOX_INSTANCE_ROOT (default: $INSTANCE_ROOT)
 EOF
 }
 
@@ -101,15 +301,95 @@ while [[ $# -gt 0 ]]; do
       [[ $# -ge 2 ]] || die "$1 requires an argument"
       docker_extra+=("$2"); shift 2 ;;
     --docker-arg=*) docker_extra+=("${1#*=}"); shift ;;
+    -i|--instance)
+      [[ $# -ge 2 ]] || die "$1 requires an argument"
+      instance_id="$(sanitize "$2")"
+      is_plausible_id "$instance_id" || die "not a usable instance id: $2"
+      shift 2 ;;
+    --instance=*)
+      instance_id="$(sanitize "${1#*=}")"
+      is_plausible_id "$instance_id" || die "not a usable instance id: ${1#*=}"
+      shift ;;
+    --repo)
+      [[ $# -ge 2 ]] || die "$1 requires an argument"
+      [[ -z "$repo_url" ]] || die "repo given twice ($repo_url and $2)"
+      repo_url="$2"; shift 2 ;;
+    --repo=*)
+      [[ -z "$repo_url" ]] || die "repo given twice ($repo_url and ${1#*=})"
+      repo_url="${1#*=}"; shift ;;
+    --branch)
+      [[ $# -ge 2 ]] || die "$1 requires an argument"
+      repo_branch="$2"; shift 2 ;;
+    --branch=*)  repo_branch="${1#*=}"; shift ;;
+    --rm-instance)
+      [[ $# -ge 2 ]] || die "$1 requires an argument"
+      rm_instance="$(sanitize "$2")"; shift 2 ;;
+    --rm-instance=*) rm_instance="$(sanitize "${1#*=}")"; shift ;;
+    --pull)      do_pull=1; shift ;;
+    --list-instances) do_list=1; shift ;;
+    --force)     force=1; shift ;;
     --yolo)      yolo=1; shift ;;
     --shell)     use_shell=1; shift ;;
     --build)     do_build=1; shift ;;
     --no-run)    run_after_build=0; shift ;;
     -h|--help)   usage; exit 0 ;;
     --)          shift; claude_args+=("$@"); break ;;
-    *)           claude_args+=("$1"); shift ;;
+    *)
+      # Positional arguments: [<repo-url>] [<instance-id>]. Only tokens that
+      # arrive before anything has been forwarded are candidates — once a claude
+      # argument has been seen, everything after it is forwarded too. That is
+      # what keeps '$PROG -p https://…' and '$PROG --model opus' working, and it
+      # makes the rule statable in one line: the repo and its id come first, or
+      # you use --repo/-i.
+      if [[ $positional_ok -eq 1 && "$1" != -* ]]; then
+        if [[ -z "$repo_url" ]] && is_git_url "$1"; then
+          repo_url="$1"; shift; continue
+        fi
+        if [[ -z "$instance_id" ]] && is_plausible_id "$1"; then
+          # With a URL in hand the next bare token is the id by definition. On
+          # its own, a token is an id only if that instance already exists;
+          # otherwise it is prompt text and must reach claude untouched.
+          if [[ -n "$repo_url" ]] || instance_exists "$(sanitize "$1")"; then
+            instance_id="$(sanitize "$1")"; shift; continue
+          fi
+        fi
+      fi
+      claude_args+=("$1"); positional_ok=0; shift ;;
   esac
 done
+
+# --- repo instances --------------------------------------------------------
+# A repo instance is a persistent host directory holding a clone, bind-mounted
+# at /projects/<id>. It replaces the $PWD mount entirely: the clone *is* the
+# project. The id is the session-history key, so it is derived from the repo
+# name and not from a hash — you have to be able to predict it.
+#
+# All of this is cheap and network-free, so a typo fails instantly.
+if [[ $do_list -eq 1 ]]; then list_instances; exit 0; fi
+if [[ -n "$rm_instance" ]]; then remove_instance "$rm_instance"; exit 0; fi
+
+if [[ -n "$repo_url" || -n "$instance_id" ]]; then
+  [[ -z "$workdir_name" ]] || \
+    die "-w/--workdir names the \$PWD mount, which a repo instance replaces; use '$PROG <url> <id>' or -i ID"
+  if [[ -z "$instance_id" ]]; then
+    # sanitize()'s generic 'project' fallback is wrong here: it would silently
+    # pool unrelated repos into one instance.
+    raw_name="$(repo_name_from_url "$repo_url")"
+    [[ "$raw_name" == *[A-Za-z0-9]* ]] || \
+      die "cannot derive an instance name from '$repo_url' — give one: $PROG <url> <id>"
+    instance_id="$(sanitize "$raw_name")"
+    is_plausible_id "$instance_id" || \
+      die "derived instance name '$instance_id' is not usable — give one: $PROG <url> <id>"
+  fi
+  instance_dir="$INSTANCE_ROOT/$instance_id"
+  if [[ -z "$repo_url" ]] && ! instance_exists "$instance_id"; then
+    die "no instance '$instance_id' in $INSTANCE_ROOT — see '$PROG --list-instances', or give a repo URL to create it"
+  fi
+else
+  [[ $do_pull -eq 0 ]]    || die "--pull only applies to a repo instance"
+  [[ -z "$repo_branch" ]] || die "--branch only applies to a repo instance"
+  [[ $force -eq 0 ]]      || die "--force only applies to --rm-instance"
+fi
 
 command -v docker >/dev/null 2>&1 || die "docker not found in PATH"
 
@@ -141,23 +421,94 @@ if [[ -n "$img_uid" && ( "$img_uid" != "$HOST_UID" || "$img_gid" != "$HOST_GID" 
   warn "run '$PROG --build' to rebuild for your ids."
 fi
 
-# --- mounts ----------------------------------------------------------------
-sanitize() {
-  # Container path component: keep it boring and filesystem-safe.
-  local s="${1//[^A-Za-z0-9._-]/-}"
-  s="${s#-}"; s="${s#.}"
-  [[ -n "$s" ]] || s=project
-  printf '%s' "$s"
-}
+# --- clone / update the instance -------------------------------------------
+# The clone runs on the HOST, with host git. It has to: SSH host aliases from
+# ~/.ssh/config, known_hosts and credential helpers all live there and none of
+# them exist inside the image. It also means --net none still gets you a
+# populated tree. Placed after the build so '--build --no-run' never touches the
+# network.
+if [[ -n "$instance_id" ]]; then
+  command -v git >/dev/null 2>&1 || \
+    die "git not found in PATH — instances are cloned on the host so they can use your ssh config and credential helpers"
+  mkdir -p "$INSTANCE_ROOT"
 
+  # Serialise setup only. Two sessions sharing one tree afterwards is allowed
+  # (and useful, e.g. one --shell alongside claude); it is the clone that must
+  # not race. Locks live in their own subdirectory, never inside the instance:
+  # a lock file has to outlive the run that took it (deleting one you hold is a
+  # race), so keeping them out of the root leaves it holding only instances.
+  lock_fd=
+  if command -v flock >/dev/null 2>&1; then
+    mkdir -p "$INSTANCE_ROOT/.locks"
+    exec {lock_fd}>"$INSTANCE_ROOT/.locks/$instance_id.lock"
+    flock "$lock_fd"
+  fi
+
+  if [[ ! -e "$instance_dir/.git" ]]; then
+    [[ -n "$repo_url" ]] || die "no instance '$instance_id' and no repo URL to create it from"
+    [[ ! -e "$instance_dir" ]] || \
+      die "$instance_dir exists but is not a git clone — remove it or choose another id"
+    info "cloning $repo_url into $instance_dir"
+    declare -a clone_opts=()
+    [[ -z "$repo_branch" ]] || clone_opts+=(--branch "$repo_branch")
+    # Clone into a sibling temp dir and rename it into place, so an interrupted
+    # clone can never leave a half-populated tree that the next run reuses as if
+    # it were finished.
+    clone_tmp="$(mktemp -d "$INSTANCE_ROOT/.tmp-$instance_id.XXXXXX")"
+    trap 'rm -rf -- "$clone_tmp"' EXIT
+    git clone ${clone_opts[@]+"${clone_opts[@]}"} -- "$repo_url" "$clone_tmp/repo" \
+      || die "clone failed: $repo_url"
+    mv -- "$clone_tmp/repo" "$instance_dir"
+    rmdir -- "$clone_tmp"
+    trap - EXIT
+  else
+    # Existing instance: the tree is reused exactly as it is. That is the whole
+    # point of an instance — work in progress survives. Only --pull may touch it.
+    origin_url="$(git -C "$instance_dir" remote get-url origin 2>/dev/null || true)"
+    if [[ -n "$repo_url" && -n "$origin_url" ]]; then
+      if [[ "$(repo_key "$repo_url")" != "$(repo_key "$origin_url")" ]]; then
+        die "instance '$instance_id' is a clone of $origin_url, not $repo_url — give it its own id: $PROG <url> <id>"
+      elif [[ "$repo_url" != "$origin_url" ]]; then
+        warn "instance '$instance_id' has origin $origin_url; reusing it for $repo_url"
+      fi
+    fi
+    if [[ -n "$repo_branch" ]]; then
+      cur_branch="$(git -C "$instance_dir" symbolic-ref --quiet --short HEAD 2>/dev/null || true)"
+      [[ "$cur_branch" == "$repo_branch" ]] || \
+        die "--branch applies to the initial clone only; instance '$instance_id' is on ${cur_branch:-a detached HEAD}"
+    fi
+    [[ $do_pull -eq 0 ]] || pull_instance "$instance_dir"
+    info "reusing instance $instance_id ($(git -C "$instance_dir" symbolic-ref --quiet --short HEAD 2>/dev/null || echo 'detached HEAD'), $instance_dir)"
+  fi
+
+  [[ -z "$lock_fd" ]] || exec {lock_fd}>&-
+
+  # $PWD is invisible in this mode, so say so once rather than let someone
+  # wonder why claude cannot see the directory they launched from.
+  info "working in $PROJECT_ROOT/$instance_id (\$PWD is not mounted)"
+
+  running="$(docker ps --filter "name=^claude-sandbox-$instance_id-[0-9]\+\$" --format '{{.Names}}' 2>/dev/null || true)"
+  [[ -z "$running" ]] || warn "instance '$instance_id' is already open in $running"
+fi
+
+# --- mounts ----------------------------------------------------------------
 declare -a mount_flags=()
 declare -A used_names=()
 
 host_pwd="$(pwd -P)"
-[[ -n "$workdir_name" ]] || workdir_name="$(basename "$host_pwd")"
-workdir_name="$(sanitize "$workdir_name")"
-used_names["$workdir_name"]="$host_pwd"
-mount_flags+=(-v "$host_pwd:$PROJECT_ROOT/$workdir_name")
+if [[ -n "$instance_id" ]]; then
+  # The clone is the project: $PWD is not mounted at all, so nothing outside the
+  # instance is reachable, and /projects/<id> is both the working directory and
+  # the session-history key.
+  project_src="$(readlink -f "$instance_dir")"
+  workdir_name="$instance_id"
+else
+  project_src="$host_pwd"
+  [[ -n "$workdir_name" ]] || workdir_name="$(basename "$host_pwd")"
+  workdir_name="$(sanitize "$workdir_name")"
+fi
+used_names["$workdir_name"]="$project_src"
+mount_flags+=(-v "$project_src:$PROJECT_ROOT/$workdir_name")
 
 declare -a add_dir_args=()
 for spec in ${extra_mounts[@]+"${extra_mounts[@]}"}; do
@@ -200,27 +551,47 @@ mount_flags+=(-v "$CONFIG_JSON:$CONTAINER_HOME/.claude.json")
 [[ -f "$HOME/.gitconfig" ]] && mount_flags+=(-v "$HOME/.gitconfig:$CONTAINER_HOME/.gitconfig:ro")
 [[ -e /etc/localtime ]] && mount_flags+=(-v "/etc/localtime:/etc/localtime:ro")
 
+# The image has no ~/.ssh, so SSH git operations inside a session fail host-key
+# verification even though the agent socket is forwarded. known_hosts is the one
+# piece of ~/.ssh that is both safe to share and actually required. ~/.ssh/config
+# is deliberately NOT mounted: it names key files, agents and ProxyJump hosts
+# that do not exist in here — which is also why cloning happens on the host.
+# For a host you have never connected to, add
+#   -e GIT_SSH_COMMAND='ssh -o StrictHostKeyChecking=accept-new'
+[[ -f "$HOME/.ssh/known_hosts" ]] && \
+  mount_flags+=(-v "$HOME/.ssh/known_hosts:$CONTAINER_HOME/.ssh/known_hosts:ro")
+
 # A [user] block reached through `includeIf "gitdir:..."` cannot match inside the
 # container, where repos live under /projects. Resolve the identity the host
-# would actually use for this directory and forward it instead. Override with
-# -e GIT_AUTHOR_NAME=... if you want a different one.
-git_id() { git -C "$host_pwd" config --get "$1" 2>/dev/null || true; }
+# would actually use for the directory we are about to mount as the project and
+# forward it instead. Override with -e GIT_AUTHOR_NAME=... — the launcher's own
+# values are emitted first precisely so that yours win.
+git_id() { git -C "$project_src" config --get "$1" 2>/dev/null || true; }
 git_name="$(git_id user.name)"
 git_email="$(git_id user.email)"
 if [[ -n "$git_name" ]]; then
-  env_flags+=(-e "GIT_AUTHOR_NAME=$git_name" -e "GIT_COMMITTER_NAME=$git_name")
+  auto_env+=(-e "GIT_AUTHOR_NAME=$git_name" -e "GIT_COMMITTER_NAME=$git_name")
 fi
 if [[ -n "$git_email" ]]; then
-  env_flags+=(-e "GIT_AUTHOR_EMAIL=$git_email" -e "GIT_COMMITTER_EMAIL=$git_email")
+  auto_env+=(-e "GIT_AUTHOR_EMAIL=$git_email" -e "GIT_COMMITTER_EMAIL=$git_email")
+fi
+# An instance lives outside every path an includeIf "gitdir:" block knows about,
+# so an identity that only exists in such a block silently disappears here — and
+# only shows up as a failed commit twenty minutes later.
+if [[ -n "$instance_id" && ( -z "$git_name" || -z "$git_email" ) ]]; then
+  warn "no git identity resolves for $project_src — commits in this sandbox will fail."
+  warn "key it off the remote instead of the path, e.g."
+  warn "  [includeIf \"hasconfig:remote.*.url:git@github.com:acme/**\"] path = ~/.gitconfig-acme"
+  warn "or pass -e GIT_AUTHOR_NAME=... -e GIT_AUTHOR_EMAIL=..."
 fi
 
 if [[ -n "${SSH_AUTH_SOCK:-}" && -S "${SSH_AUTH_SOCK}" ]]; then
   mount_flags+=(-v "$SSH_AUTH_SOCK:/ssh-agent")
-  env_flags+=(-e SSH_AUTH_SOCK=/ssh-agent)
+  auto_env+=(-e SSH_AUTH_SOCK=/ssh-agent)
 fi
 
 for v in TERM COLORTERM TZ; do
-  [[ -n "${!v:-}" ]] && env_flags+=(-e "$v=${!v}")
+  [[ -n "${!v:-}" ]] && auto_env+=(-e "$v=${!v}")
 done
 
 # --- command ---------------------------------------------------------------
@@ -239,6 +610,9 @@ fi
 declare -a tty_flags=(-i)
 [[ -t 0 && -t 1 ]] && tty_flags+=(-t)
 
+# auto_env comes before env_flags: docker keeps the LAST occurrence of a
+# duplicate key, so this is what makes an explicit -e override the launcher's
+# own value rather than the other way round.
 exec docker run --rm --init \
   "${tty_flags[@]}" \
   --user "$HOST_UID:$HOST_GID" \
@@ -248,6 +622,7 @@ exec docker run --rm --init \
   -e "HOME=$CONTAINER_HOME" \
   -w "$PROJECT_ROOT/$workdir_name" \
   "${mount_flags[@]}" \
+  ${auto_env[@]+"${auto_env[@]}"} \
   ${env_flags[@]+"${env_flags[@]}"} \
   ${docker_extra[@]+"${docker_extra[@]}"} \
   "$IMAGE" \

@@ -118,8 +118,10 @@ RUN set -eux; \
       usermod -d /home/claude "$(getent passwd "${UID}" | cut -d: -f1)"; \
     fi; \
     mkdir -p /projects /home/claude/.npm-global /home/claude/go /home/claude/.gem \
-             /home/claude/.cache /home/claude/.config /home/claude/.local/bin; \
-    chown -R "${UID}:${GID}" /projects /home/claude
+             /home/claude/.cache /home/claude/.config /home/claude/.local/bin \
+             /home/claude/.ssh; \
+    chown -R "${UID}:${GID}" /projects /home/claude; \
+    chmod 0700 /home/claude/.ssh
 
 ENV HOME=/home/claude \
     LANG=C.UTF-8 \
