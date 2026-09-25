@@ -106,6 +106,23 @@ RUN set -eux; \
     chmod 0755 /usr/local/bin/claude; \
     echo "${version}" > /etc/claude-code-version
 
+# --- read-only git credentials ---------------------------------------------
+# `claude-sandbox --git-ro` mounts a netrc holding a read-only forge token at
+# ~/.netrc. Go finds that by itself (GOAUTH defaults to netrc); git needs a
+# helper, and Debian's contrib/credential/netrc directory is empty, so ship one.
+#
+# Registered here at the system level rather than injected per run: with no
+# netrc mounted the helper finds nothing and git falls through to the helpers
+# named by a mounted ~/.gitconfig, which is the existing default-sandbox
+# behaviour. `git config --system` appends, leaving the git-lfs filters alone.
+COPY git-credential-netrc-ro /usr/local/bin/git-credential-netrc-ro
+RUN set -eux; \
+    chmod 0755 /usr/local/bin/git-credential-netrc-ro; \
+    git config --system credential.helper netrc-ro; \
+    git config --system --get credential.helper; \
+    printf 'protocol=https\nhost=example.invalid\n\n' \
+      | NETRC=/dev/null git-credential-netrc-ro get
+
 # --- user ------------------------------------------------------------------
 RUN set -eux; \
     if ! getent group "${GID}" >/dev/null; then groupadd -g "${GID}" claude; fi; \

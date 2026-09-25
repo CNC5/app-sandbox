@@ -1,2 +1,4 @@
-# The build downloads everything it needs; nothing from the context is used.
+# The build downloads everything it needs; the credential helper is the one
+# thing it takes from the context.
 *
+!git-credential-netrc-ro

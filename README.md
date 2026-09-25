@@ -58,6 +58,7 @@ flag works. Use `--` to stop launcher parsing explicitly.
 | `-m, --mount DIR[:NAME]` | Also mount `DIR` at `/projects/NAME` (default `NAME` = basename). Repeatable. Each extra mount is passed to Claude as `--add-dir`. |
 | `-w, --workdir NAME` | Name for the `$PWD` mount (default: basename of `$PWD`). |
 | `--git` | Forward `$SSH_AUTH_SOCK`, letting the sandbox reach git remotes. Off by default — see [No remote writes by default](#no-remote-writes-by-default). |
+| `--git-ro[=FILE]` | Forward a netrc holding a token you scoped to reads on the forge instead: fetch and `go mod download` work, push is refused. See [Reads without writes](#reads-without-writes). |
 | `--yolo` | Add `--dangerously-skip-permissions`. |
 | `--shell` | Start `bash -l` instead of `claude`. |
 | `-e, --env VAR[=VALUE]` | Pass an environment variable through. Repeatable. |
@@ -81,7 +82,8 @@ Repo instances:
 | `--force` | With `--rm-instance`: delete anyway. |
 
 Also read from the environment: `CLAUDE_SANDBOX_IMAGE`, `CLAUDE_SANDBOX_NET`,
-`CLAUDE_SANDBOX_CONFIG_DIR`, `CLAUDE_SANDBOX_CONFIG_JSON`, `CLAUDE_SANDBOX_INSTANCE_ROOT`.
+`CLAUDE_SANDBOX_CONFIG_DIR`, `CLAUDE_SANDBOX_CONFIG_JSON`, `CLAUDE_SANDBOX_INSTANCE_ROOT`,
+`CLAUDE_SANDBOX_NETRC`.
 
 ### Mounting extra directories
 
@@ -127,12 +129,77 @@ claude-sandbox --pull fix-42                # host git fetches; the sandbox just
 claude-sandbox --git                        # remotes reachable, pushes allowed
 ```
 
-It is all-or-nothing on purpose, not an oversight: the agent signs the ssh handshake and never
-learns which git command follows, so "forward it for `fetch` but not for `push`" does not exist. If
-you want reads in the sandbox and writes only outside, give it a credential the *forge* restricts —
-a read-only deploy key or a fine-grained token with `Contents: Read` — in an agent of its own.
+It is all-or-nothing for the key it holds, and that is not an oversight: the agent signs the ssh
+handshake and never learns which git command follows, so "forward it for `fetch` but not for `push`"
+does not exist at that layer.
 
-Two things this does **not** do. It bans writes to git remotes, not exfiltration: a container with a
+### Reads without writes
+
+The split does exist one layer down, at the credential. `--git-ro` forwards a netrc holding a token
+whose scope *on the forge* is read-only:
+
+```sh
+mkdir -p ~/.config/claude-sandbox
+install -m 600 /dev/null ~/.config/claude-sandbox/netrc
+cat >> ~/.config/claude-sandbox/netrc <<'EOF'
+machine github.com login x-access-token password github_pat_...
+EOF
+
+claude-sandbox --git-ro                     # fetch and `go mod download` work, push 403s
+```
+
+On GitHub that means a fine-grained PAT with **Contents: Read-only**, or a GitHub App installation
+token with the same permission. A classic PAT is not an option: its `repo` scope carries write and
+there is no read-only equivalent. Other forges have their own — a GitLab project access token with
+`read_repository`, a Gitea or Forgejo token scoped to `read:repository`. Anything your forge scopes
+to reads will do. Use `--git-ro=FILE` or `$CLAUDE_SANDBOX_NETRC` to keep the file elsewhere — it
+must be mode `600`, because it is a bearer token in cleartext.
+
+Read-only *deploy* keys are the other shape of this, but they are SSH and so do not belong in a
+netrc. To use one, load it into an agent of its own and forward that with `--git` instead
+(`ssh-agent -a /run/user/$(id -u)/ro.sock`, `ssh-add` the key, then run with `SSH_AUTH_SOCK` set to
+it). Same boundary, different transport; one caveat is that several deploy keys in one agent
+disambiguate badly, since the forge picks a key before it knows which repo you want.
+
+Be clear about where the boundary is. The launcher is not enforcing anything here: it decides
+*which* credential goes in, and the forge decides what that credential can do. Put a
+write-capable token in that file and the sandbox can push, with nothing to stop it. That is a
+weaker guarantee than the default (where no credential exists at all) and a different one from
+`--git` (where the guarantee is that you asked for writes). It is the right trade when the sandbox
+genuinely needs to read private code — most often a Go module graph.
+
+Both halves of that are handled. Go reads netrc natively, since `GOAUTH` defaults to it. git does
+not, and Debian ships `contrib/credential/netrc` as an empty directory, so the image carries
+`git-credential-netrc-ro` and registers it in `/etc/gitconfig`. With no netrc mounted it finds
+nothing and git falls through, which is exactly the default sandbox's behaviour.
+
+One netrc gotcha, because it bites the two halves differently: if your forge listens on a
+non-default port, put the port in the machine name.
+
+```
+machine forge.corp:3000 login bot password <read-only token>
+```
+
+Go matches netrc against the URL's `host:port` verbatim, so on such a forge that is the only
+spelling it will use. The bundled git helper prefers it too and falls back to the bare host, so a
+port-less entry still works for git on its own — but only for git. On `:443`, which is every hosted
+forge, `machine github.com` is all you need.
+
+`GOPRIVATE`, `GONOPROXY` and `GONOSUMDB` are resolved on the host with `go env` and forwarded, for
+the same reason the git identity is: they live in the host's go env file, which is not mounted, so
+in the container they would read empty and a private module path would be looked up on
+`proxy.golang.org` — which 404s, having first been told the path. If the project is a Go module and
+none of the three is set anywhere, the launcher says so rather than letting you find out from a
+build failure:
+
+```sh
+go env -w GOPRIVATE='github.com/acme/*'     # on the host, once
+```
+
+`--git` and `--git-ro` are refused together. One says "it can push", the other says "it cannot";
+together they mean the first.
+
+Two things none of this does. It bans writes to git remotes, not exfiltration: a container with a
 network still has `curl`. Use `--net none` if that is the requirement. And it says nothing about
 what Claude does to the tree you mounted — that is what the commit-then-review step is for.
 
@@ -212,6 +279,8 @@ Debian trixie, plus:
 - **Ruby** 3.3
 - **C/C++** — gcc, g++, gdb, clang, clangd, lldb, cmake, ninja, pkg-config
 - git, git-lfs, gh, openssh-client, ripgrep, fd, jq, curl/wget, and the usual shell tools
+- `git-credential-netrc-ro`, registered in `/etc/gitconfig` — the git half of
+  [`--git-ro`](#reads-without-writes), and inert without a netrc to read
 
 Auto-update is disabled (`DISABLE_AUTOUPDATER=1`). Since `~/.claude` is shared with the host, an
 in-container update would churn your real config dir and re-download the binary on every run. The
@@ -222,6 +291,9 @@ image is the update unit — `claude-sandbox --build` pulls the current release.
 - `~/.gitconfig` is mounted read-only.
 - `$SSH_AUTH_SOCK` is **not** forwarded unless you pass `--git`, so by default the sandbox cannot
   reach a remote at all — see [No remote writes by default](#no-remote-writes-by-default).
+- `~/.config/claude-sandbox/netrc` is mounted read-only at `~/.netrc`, but only under `--git-ro`.
+  Both git and Go read it there. `GOPRIVATE`/`GONOPROXY`/`GONOSUMDB` are resolved with host `go env`
+  and forwarded alongside it — see [Reads without writes](#reads-without-writes).
 - `~/.ssh/known_hosts` is mounted read-only, so `--git` pushes pass host-key verification.
   `~/.ssh/config` is deliberately *not* mounted — it names key files, agents and `ProxyJump` hosts
   that do not exist in the container (which is also why instances are cloned on the host). For a
