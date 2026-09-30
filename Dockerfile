@@ -24,7 +24,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       locales tzdata \
       ripgrep fd-find \
       build-essential gdb cmake ninja-build pkg-config clang clangd lldb \
-      python3 python3-dev python3-venv python3-pip pipx \
+      libonig-dev \
+      python3 python3-dev python3-venv python3-pip \
       ruby-full \
  && ln -s "$(command -v fdfind)" /usr/local/bin/fd \
  && rm -rf /var/lib/apt/lists/*
@@ -62,6 +63,82 @@ RUN set -eux; \
     /usr/local/go/bin/go version
 
 ENV PATH=/usr/local/go/bin:$PATH
+
+# --- uv (Python package manager; also installs the Ansible tooling) --------
+# Not in Debian, and what makes --git-ro useful to a Python project: uv reads
+# ~/.netrc for index credentials on its own, and for a git+https dependency it
+# asks the git credential helper — the netrc-ro one registered further down.
+# Neither half needs wiring up.
+ARG UV_VERSION=0.12.20
+RUN set -eux; \
+    case "$(dpkg --print-architecture)" in \
+      amd64) uv_arch=x86_64-unknown-linux-gnu ;; \
+      arm64) uv_arch=aarch64-unknown-linux-gnu ;; \
+      *) echo "unsupported architecture: $(dpkg --print-architecture)" >&2; exit 1 ;; \
+    esac; \
+    tarball="uv-${uv_arch}.tar.gz"; \
+    base="https://github.com/astral-sh/uv/releases/download/${UV_VERSION}"; \
+    curl -fsSL -o "/tmp/${tarball}" "${base}/${tarball}"; \
+    curl -fsSL "${base}/${tarball}.sha256" \
+      | grep " ${tarball}\$" | sed "s|  |  /tmp/|" | sha256sum -c -; \
+    tar -xzf "/tmp/${tarball}" -C /tmp; \
+    install -m 0755 "/tmp/uv-${uv_arch}/uv" /usr/local/bin/uv; \
+    install -m 0755 "/tmp/uv-${uv_arch}/uvx" /usr/local/bin/uvx; \
+    rm -rf "/tmp/${tarball}" "/tmp/uv-${uv_arch}"; \
+    uv --version; uvx --version
+
+# uv hardlinks out of its cache into the venv it is building. The cache is on
+# the container filesystem and the venv is usually inside a bind-mounted
+# project, so the link fails across devices and uv falls back to copying —
+# after saying so on every install. Ask for the copy up front.
+ENV UV_LINK_MODE=copy
+
+# --- Ansible (one uv venv, entry points symlinked onto PATH) ---------------
+# ansible-lint, molecule and ansible-navigator each read collections out of the
+# environment they run in, so they share a venv with the full `ansible` bundle
+# rather than getting one each: a lint run has to see what a playbook run sees.
+# /opt keeps it clear of ~, which the launcher replaces with bind mounts. The
+# venv's entry points carry an absolute shebang, so symlinking them into
+# /usr/local/bin is enough and needs no PATH entry. The glob is deliberately not
+# bin/*: that directory also holds black, jsonschema and other transitive
+# scripts with no business in /usr/local/bin.
+#
+# The `uv/tools` in the path is load-bearing, unfortunately. Reaching ansible-
+# lint by symlink means its own bin dir is not on PATH, so it prepends it and
+# prints "PATH altered ... usually a sign of broken local setup" unless every
+# path it injects looks like pipx's tool store or uv's. It is a uv tool env, so
+# let it look like one; the alternative is that warning on every lint run.
+# libonig-dev is in the apt list above for this block: on arm64 onigurumacffi,
+# which ansible-navigator needs, has no wheel and builds against system
+# oniguruma.
+ARG ANSIBLE_VERSION=14.4.0
+ARG ANSIBLE_LINT_VERSION=26.9.0
+ARG MOLECULE_VERSION=26.9.0
+ARG ANSIBLE_NAVIGATOR_VERSION=26.9.0
+RUN set -eux; \
+    uv venv --python /usr/bin/python3 /opt/uv/tools/ansible; \
+    uv pip install --no-cache --python /opt/uv/tools/ansible/bin/python \
+      "ansible==${ANSIBLE_VERSION}" \
+      "ansible-lint==${ANSIBLE_LINT_VERSION}" \
+      "molecule==${MOLECULE_VERSION}" \
+      "ansible-navigator==${ANSIBLE_NAVIGATOR_VERSION}"; \
+    for bin in /opt/uv/tools/ansible/bin/ansible* \
+               /opt/uv/tools/ansible/bin/molecule \
+               /opt/uv/tools/ansible/bin/yamllint; do \
+      ln -s "${bin}" "/usr/local/bin/$(basename "${bin}")"; \
+    done; \
+    ansible --version; \
+    ansible-galaxy collection list 2>/dev/null | grep -q community.general; \
+    ansible-lint --version; molecule --version; \
+    ansible-navigator --version; yamllint --version
+
+# Nothing in here can start a container, so ansible-navigator's default (run
+# the playbook inside an execution environment under podman) fails on contact.
+# Run local instead; -e ANSIBLE_NAVIGATOR_EXECUTION_ENVIRONMENT=True if you have
+# wired a runtime in yourself. Its log defaults to ./ansible-navigator.log,
+# which is a file dropped in whatever repo you mounted; move it out of the way.
+ENV ANSIBLE_NAVIGATOR_EXECUTION_ENVIRONMENT=False \
+    ANSIBLE_NAVIGATOR_LOG_FILE=/tmp/ansible-navigator.log
 
 # --- GitHub CLI ------------------------------------------------------------
 # Not in Debian. Worth having: a mounted ~/.gitconfig commonly wires `gh` in as

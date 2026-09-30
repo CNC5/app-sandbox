@@ -21,7 +21,7 @@ git clone <this repo> ~/Documents/code/claude-sandbox   # or just have the direc
 ln -s ~/Documents/code/claude-sandbox/claude-sandbox ~/.local/bin/claude-sandbox
 ```
 
-The first run builds the image automatically (a few minutes — it downloads ~500MB of toolchains).
+The first run builds the image automatically (a few minutes — it downloads ~600MB of toolchains).
 You can also build it explicitly:
 
 ```sh
@@ -58,7 +58,7 @@ flag works. Use `--` to stop launcher parsing explicitly.
 | `-m, --mount DIR[:NAME]` | Also mount `DIR` at `/projects/NAME` (default `NAME` = basename). Repeatable. Each extra mount is passed to Claude as `--add-dir`. |
 | `-w, --workdir NAME` | Name for the `$PWD` mount (default: basename of `$PWD`). |
 | `--git` | Forward `$SSH_AUTH_SOCK`, letting the sandbox reach git remotes. Off by default — see [No remote writes by default](#no-remote-writes-by-default). |
-| `--git-ro[=FILE]` | Forward a netrc holding a token you scoped to reads on the forge instead: fetch and `go mod download` work, push is refused. See [Reads without writes](#reads-without-writes). |
+| `--git-ro[=FILE]` | Forward a netrc holding a token you scoped to reads on the forge instead: fetch, `go mod download` and `uv sync` work, push is refused. See [Reads without writes](#reads-without-writes). |
 | `--yolo` | Add `--dangerously-skip-permissions`. |
 | `--shell` | Start `bash -l` instead of `claude`. |
 | `-e, --env VAR[=VALUE]` | Pass an environment variable through. Repeatable. |
@@ -173,6 +173,14 @@ not, and Debian ships `contrib/credential/netrc` as an empty directory, so the i
 `git-credential-netrc-ro` and registers it in `/etc/gitconfig`. With no netrc mounted it finds
 nothing and git falls through, which is exactly the default sandbox's behaviour.
 
+uv reads it too, and needed nothing wired up for either half: netrc is always on as a credential
+source for indexes, and for a `git+https://` dependency uv asks the git credential helper — the same
+`netrc-ro`. What does *not* cross is host-global uv config. An index declared in
+`~/.config/uv/uv.toml`, or in `$UV_INDEX` on the host, is invisible in here, the same way the host's
+go env file is. Unlike `GOPRIVATE` the launcher does not paper over that, because the usual place to
+declare a private index is the project's own `pyproject.toml`, which is mounted with the project and
+so needs no help; for a host-global one, pass it through with `-e`.
+
 One netrc gotcha, because it bites the two halves differently: if your forge listens on a
 non-default port, put the port in the machine name.
 
@@ -274,10 +282,15 @@ Debian trixie, plus:
 - **Claude Code** — native binary, checksum-verified against the release manifest, at a pinnable
   version (`--build-arg CLAUDE_VERSION=2.1.267`; defaults to `stable`)
 - **Node.js** 24.x LTS, npm
-- **Python** 3.13 + venv/pip/pipx
+- **Python** 3.13 + venv/pip
+- **uv** 0.12 — `uv` and `uvx`. It replaces `pipx`, which is no longer installed; `uv tool install`
+  puts its shims in the same `~/.local/bin`
 - **Go** 1.27
 - **Ruby** 3.3
 - **C/C++** — gcc, g++, gdb, clang, clangd, lldb, cmake, ninja, pkg-config
+- **Ansible** 14 — the full collection bundle, plus ansible-lint, molecule, ansible-navigator and
+  yamllint, sharing one venv at `/opt/uv/tools/ansible` with the entry points symlinked onto
+  `PATH`. Easily the largest thing in the image
 - git, git-lfs, gh, openssh-client, ripgrep, fd, jq, curl/wget, and the usual shell tools
 - `git-credential-netrc-ro`, registered in `/etc/gitconfig` — the git half of
   [`--git-ro`](#reads-without-writes), and inert without a netrc to read
@@ -291,8 +304,12 @@ image is the update unit — `claude-sandbox --build` pulls the current release.
 - `~/.gitconfig` is mounted read-only.
 - `$SSH_AUTH_SOCK` is **not** forwarded unless you pass `--git`, so by default the sandbox cannot
   reach a remote at all — see [No remote writes by default](#no-remote-writes-by-default).
+- Ansible's ssh transport rides that same boundary: with no agent forwarded it reaches
+  `connection: local` hosts and nothing else. `--git` forwards the agent for both at once — there is
+  no giving it to `ansible-playbook` while withholding it from `git push`. Inventories need real
+  hostnames either way, since `~/.ssh/config` is not mounted and its aliases do not resolve in here.
 - `~/.config/claude-sandbox/netrc` is mounted read-only at `~/.netrc`, but only under `--git-ro`.
-  Both git and Go read it there. `GOPRIVATE`/`GONOPROXY`/`GONOSUMDB` are resolved with host `go env`
+  git, Go and uv all read it there. `GOPRIVATE`/`GONOPROXY`/`GONOSUMDB` are resolved with host `go env`
   and forwarded alongside it — see [Reads without writes](#reads-without-writes).
 - `~/.ssh/known_hosts` is mounted read-only, so `--git` pushes pass host-key verification.
   `~/.ssh/config` is deliberately *not* mounted — it names key files, agents and `ProxyJump` hosts
@@ -327,8 +344,8 @@ image is the update unit — `claude-sandbox --build` pulls the current release.
   `rm -rf` on the directory). Two repos with the same basename need an explicit id — the launcher
   refuses to reuse an instance whose `origin` is a different repo rather than silently merging them.
 - Only mounted directories are reachable. Everything else the container writes disappears on exit,
-  including anything installed with `apt`, `npm -g`, `pip`, or `go install`. Add it to the Dockerfile
-  if you need it to stick.
+  including anything installed with `apt`, `npm -g`, `pip`, `uv tool install`, or `go install`.
+  Add it to the Dockerfile if you need it to stick.
 - The image is built for the uid:gid of whoever ran `--build`. On a machine with several users, each
   needs their own build (`--image claude-sandbox:alice`); the launcher warns when the ids don't match
   and keeps going — files stay correctly owned, the container user just has no name.
