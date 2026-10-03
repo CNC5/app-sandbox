@@ -238,6 +238,7 @@ Sandbox options:
                           credential in the container at all, so it cannot push
                           — review on the host and push from there. Forwarding
                           is all-or-nothing, so this re-enables fetch too.
+                          The --git-ro netrc is forwarded as well, if present.
       --git-ro[=FILE]     Forward a read-only HTTPS credential instead. FILE is
                           a netrc holding a token you scoped to reads on the
                           forge (default: \$CLAUDE_SANDBOX_NETRC, below). git
@@ -625,10 +626,12 @@ fi
 #             this launcher's doing — it is the token's scope, enforced by the
 #             forge. We only decide which credential goes in.
 #
-# So they are contradictory rather than additive, and asking for both is much
-# more likely to be a mistake than a plan.
+# --git is a superset: it forwards the netrc too, when there is one, so that
+# https remotes and Go/uv dependencies reach the same repos ssh does. Asking for
+# both is still refused — --git-ro is a claim that the sandbox cannot push, and
+# --git makes it false, so the pair is much more likely a mistake than a plan.
 if [[ $forward_agent -eq 1 && $use_netrc -eq 1 ]]; then
-  die "--git and --git-ro contradict each other: --git forwards an agent that can push. Pick one."
+  die "--git and --git-ro contradict each other: --git forwards an agent that can push, and the netrc with it. Pick one."
 fi
 
 if [[ $forward_agent -eq 1 ]]; then
@@ -636,57 +639,73 @@ if [[ $forward_agent -eq 1 ]]; then
     mount_flags+=(-v "$SSH_AUTH_SOCK:/ssh-agent")
     auto_env+=(-e SSH_AUTH_SOCK=/ssh-agent)
   else
-    warn "--git given but \$SSH_AUTH_SOCK is not a live socket on the host — remotes stay unreachable"
+    warn "--git given but \$SSH_AUTH_SOCK is not a live socket on the host — ssh remotes stay unreachable"
   fi
 else
   # Without a credential, an https remote would otherwise sit on a username
   # prompt until it is noticed. Fail it instead. This holds under --git-ro too:
   # a host the netrc says nothing about should fail, not wait.
   auto_env+=(-e GIT_TERMINAL_PROMPT=0)
-  if [[ $use_netrc -eq 1 ]]; then
-    netrc_path="${netrc_src:-$NETRC_FILE}"
-    netrc_path="${netrc_path/#\~/$HOME}"
-    [[ -e "$netrc_path" ]] || die "--git-ro: no netrc at $netrc_path. Create it with a token you scoped to reads on the forge:
+fi
+
+# --git-ro insists on a netrc; --git takes the default one if it is there and
+# carries on without it if not.
+netrc_path=""
+netrc_flag=""
+if [[ $use_netrc -eq 1 ]]; then
+  netrc_flag=--git-ro
+  netrc_path="${netrc_src:-$NETRC_FILE}"
+  netrc_path="${netrc_path/#\~/$HOME}"
+  [[ -e "$netrc_path" ]] || die "--git-ro: no netrc at $netrc_path. Create it with a token you scoped to reads on the forge:
     machine github.com login x-access-token password <read-only token>
   then chmod 600 it. Elsewhere is fine too: --git-ro=FILE, or \$CLAUDE_SANDBOX_NETRC."
-    [[ -f "$netrc_path" ]] || die "--git-ro: $netrc_path is not a regular file"
-    netrc_path="$(readlink -f "$netrc_path")"
-    grep -qE '(^|[[:space:]])(machine|default)([[:space:]]|$)' "$netrc_path" \
-      || die "--git-ro: $netrc_path has no 'machine' or 'default' entry, so it is not a netrc"
-    # It carries a bearer token in cleartext. curl and ftp refuse a netrc that
-    # anyone else can read; match them. The check is advisory only — a non-GNU
-    # stat skips it rather than blocking the run.
-    netrc_mode="$(stat -c '%a' "$netrc_path" 2>/dev/null || true)"
-    [[ -z "$netrc_mode" ]] || (( (8#$netrc_mode & 8#77) == 0 )) \
-      || die "--git-ro: $netrc_path is mode $netrc_mode and holds a token — chmod 600 it"
-    mount_flags+=(-v "$netrc_path:$CONTAINER_HOME/.netrc:ro")
+elif [[ $forward_agent -eq 1 && -e "${NETRC_FILE/#\~/$HOME}" ]]; then
+  netrc_flag=--git
+  netrc_path="${NETRC_FILE/#\~/$HOME}"
+fi
 
-    # Go reads that file by itself: GOAUTH defaults to netrc. git does not, and
-    # is pointed at it by credential.helper=netrc-ro in the image's
-    # /etc/gitconfig — see git-credential-netrc-ro next to this script.
-    #
-    # What Go does *not* get for free is which module paths are private. That
-    # lives in the host's go env file, which is not among the things mounted, so
-    # in here it reads empty and a private path is looked up on
-    # proxy.golang.org — which 404s, having first been told the path. Resolve it
-    # on the host and forward it, the same way the git identity above is.
-    if command -v go >/dev/null 2>&1; then
-      gopriv=""; gonoproxy=""; gonosumdb=""
-      { read -r gopriv; read -r gonoproxy; read -r gonosumdb; } \
-        < <(go env GOPRIVATE GONOPROXY GONOSUMDB 2>/dev/null) || true
-      [[ -z "$gopriv" ]]    || auto_env+=(-e "GOPRIVATE=$gopriv")
-      [[ -z "$gonoproxy" ]] || auto_env+=(-e "GONOPROXY=$gonoproxy")
-      [[ -z "$gonosumdb" ]] || auto_env+=(-e "GONOSUMDB=$gonosumdb")
-      if [[ -z "$gopriv$gonoproxy$gonosumdb" && -f "$project_src/go.mod" ]]; then
-        warn "--git-ro: this is a Go module but GOPRIVATE is unset on the host, so a"
-        warn "  private dependency will be looked up on proxy.golang.org and fail. Fix it"
-        warn "  once with: go env -w GOPRIVATE='github.com/acme/*'  (or pass -e GOPRIVATE=...)"
-      fi
+if [[ -n "$netrc_path" ]]; then
+  [[ -f "$netrc_path" ]] || die "$netrc_flag: $netrc_path is not a regular file"
+  netrc_path="$(readlink -f "$netrc_path")"
+  grep -qE '(^|[[:space:]])(machine|default)([[:space:]]|$)' "$netrc_path" \
+    || die "$netrc_flag: $netrc_path has no 'machine' or 'default' entry, so it is not a netrc"
+  # It carries a bearer token in cleartext. curl and ftp refuse a netrc that
+  # anyone else can read; match them. The check is advisory only — a non-GNU
+  # stat skips it rather than blocking the run.
+  netrc_mode="$(stat -c '%a' "$netrc_path" 2>/dev/null || true)"
+  [[ -z "$netrc_mode" ]] || (( (8#$netrc_mode & 8#77) == 0 )) \
+    || die "$netrc_flag: $netrc_path is mode $netrc_mode and holds a token — chmod 600 it"
+  mount_flags+=(-v "$netrc_path:$CONTAINER_HOME/.netrc:ro")
+
+  # Go reads that file by itself: GOAUTH defaults to netrc. git does not, and
+  # is pointed at it by credential.helper=netrc-ro in the image's
+  # /etc/gitconfig — see git-credential-netrc-ro next to this script.
+  #
+  # What Go does *not* get for free is which module paths are private. That
+  # lives in the host's go env file, which is not among the things mounted, so
+  # in here it reads empty and a private path is looked up on
+  # proxy.golang.org — which 404s, having first been told the path. Resolve it
+  # on the host and forward it, the same way the git identity above is.
+  if command -v go >/dev/null 2>&1; then
+    gopriv=""; gonoproxy=""; gonosumdb=""
+    { read -r gopriv; read -r gonoproxy; read -r gonosumdb; } \
+      < <(go env GOPRIVATE GONOPROXY GONOSUMDB 2>/dev/null) || true
+    [[ -z "$gopriv" ]]    || auto_env+=(-e "GOPRIVATE=$gopriv")
+    [[ -z "$gonoproxy" ]] || auto_env+=(-e "GONOPROXY=$gonoproxy")
+    [[ -z "$gonosumdb" ]] || auto_env+=(-e "GONOSUMDB=$gonosumdb")
+    if [[ -z "$gopriv$gonoproxy$gonosumdb" && -f "$project_src/go.mod" ]]; then
+      warn "$netrc_flag: this is a Go module but GOPRIVATE is unset on the host, so a"
+      warn "  private dependency will be looked up on proxy.golang.org and fail. Fix it"
+      warn "  once with: go env -w GOPRIVATE='github.com/acme/*'  (or pass -e GOPRIVATE=...)"
     fi
-    info "--git-ro: forwarding $netrc_path — the sandbox gets exactly what that token is scoped for"
-  elif [[ -n "${SSH_AUTH_SOCK:-}" && -S "${SSH_AUTH_SOCK}" ]]; then
-    info "ssh agent withheld: fetch and push are unavailable in here (--git forwards it, --git-ro forwards a read-only token)"
   fi
+  if [[ $use_netrc -eq 1 ]]; then
+    info "--git-ro: forwarding $netrc_path — the sandbox gets exactly what that token is scoped for"
+  else
+    info "--git: forwarding $netrc_path alongside the ssh agent"
+  fi
+elif [[ $forward_agent -eq 0 && -n "${SSH_AUTH_SOCK:-}" && -S "${SSH_AUTH_SOCK}" ]]; then
+  info "ssh agent withheld: fetch and push are unavailable in here (--git forwards it, --git-ro forwards a read-only token)"
 fi
 
 for v in TERM COLORTERM TZ; do

@@ -57,7 +57,7 @@ flag works. Use `--` to stop launcher parsing explicitly.
 |---|---|
 | `-m, --mount DIR[:NAME]` | Also mount `DIR` at `/projects/NAME` (default `NAME` = basename). Repeatable. Each extra mount is passed to Claude as `--add-dir`. |
 | `-w, --workdir NAME` | Name for the `$PWD` mount (default: basename of `$PWD`). |
-| `--git` | Forward `$SSH_AUTH_SOCK`, letting the sandbox reach git remotes. Off by default — see [No remote writes by default](#no-remote-writes-by-default). |
+| `--git` | Forward `$SSH_AUTH_SOCK`, letting the sandbox reach git remotes, plus the `--git-ro` netrc if one exists. Off by default — see [No remote writes by default](#no-remote-writes-by-default). |
 | `--git-ro[=FILE]` | Forward a netrc holding a token you scoped to reads on the forge instead: fetch, `go mod download` and `uv sync` work, push is refused. See [Reads without writes](#reads-without-writes). |
 | `--yolo` | Add `--dangerously-skip-permissions`. |
 | `--shell` | Start `bash -l` instead of `claude`. |
@@ -204,6 +204,11 @@ build failure:
 go env -w GOPRIVATE='github.com/acme/*'     # on the host, once
 ```
 
+`--git` forwards that netrc too, when it exists at the default location (`$CLAUDE_SANDBOX_NETRC`
+or `~/.config/claude-sandbox/netrc`), so https remotes and private Go and uv dependencies keep
+working alongside the ssh agent. It goes through the same checks — a netrc that is malformed or not
+mode `600` stops the run — and with none there `--git` simply forwards the agent alone.
+
 `--git` and `--git-ro` are refused together. One says "it can push", the other says "it cannot";
 together they mean the first.
 
@@ -308,7 +313,8 @@ image is the update unit — `claude-sandbox --build` pulls the current release.
   `connection: local` hosts and nothing else. `--git` forwards the agent for both at once — there is
   no giving it to `ansible-playbook` while withholding it from `git push`. Inventories need real
   hostnames either way, since `~/.ssh/config` is not mounted and its aliases do not resolve in here.
-- `~/.config/claude-sandbox/netrc` is mounted read-only at `~/.netrc`, but only under `--git-ro`.
+- `~/.config/claude-sandbox/netrc` is mounted read-only at `~/.netrc`, but only under `--git-ro`, or
+  under `--git` when it exists.
   git, Go and uv all read it there. `GOPRIVATE`/`GONOPROXY`/`GONOSUMDB` are resolved with host `go env`
   and forwarded alongside it — see [Reads without writes](#reads-without-writes).
 - `~/.ssh/known_hosts` is mounted read-only, so `--git` pushes pass host-key verification.
