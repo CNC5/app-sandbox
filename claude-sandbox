@@ -36,6 +36,7 @@ use_shell=0
 forward_agent=0   # --git: forward the ssh agent, i.e. allow writes to remotes
 use_netrc=0       # --git-ro: forward a netrc the forge has scoped to reads
 netrc_src=""      # --git-ro=FILE overriding $NETRC_FILE
+containers=0      # --containers: let buildah/podman build and run images
 workdir_name=""
 
 repo_url=""
@@ -54,6 +55,7 @@ declare -a env_flags=()      # user's -e flags
 declare -a auto_env=()       # launcher-derived -e flags; emitted before the user's
 declare -a claude_args=()
 declare -a docker_extra=()
+declare -a security_flags=() # --containers relaxations
 
 die() { printf '%s: %s\n' "$PROG" "$*" >&2; exit 1; }
 warn() { printf '%s: %s\n' "$PROG" "$*" >&2; }
@@ -245,6 +247,10 @@ Sandbox options:
                           fetch, git clone and 'go mod download' then reach
                           private repos, and push is refused by the forge. Not
                           combinable with --git, which can push.
+      --containers        Let buildah and podman build and run images inside
+                          the sandbox, rootless. Lifts Docker's seccomp,
+                          AppArmor and /proc masking for this container, and
+                          gives it throwaway image storage.
       --yolo              Add --dangerously-skip-permissions.
       --shell             Start an interactive bash shell instead of claude.
   -e, --env VAR[=VALUE]   Pass an environment variable through. Repeatable.
@@ -348,6 +354,7 @@ while [[ $# -gt 0 ]]; do
     --git)       forward_agent=1; shift ;;
     --git-ro)    use_netrc=1; shift ;;
     --git-ro=*)  use_netrc=1; netrc_src="${1#*=}"; shift ;;
+    --containers) containers=1; shift ;;
     --yolo)      yolo=1; shift ;;
     --shell)     use_shell=1; shift ;;
     --build)     do_build=1; shift ;;
@@ -634,10 +641,12 @@ if [[ $forward_agent -eq 1 && $use_netrc -eq 1 ]]; then
   die "--git and --git-ro contradict each other: --git forwards an agent that can push, and the netrc with it. Pick one."
 fi
 
+agent_forwarded=0
 if [[ $forward_agent -eq 1 ]]; then
   if [[ -n "${SSH_AUTH_SOCK:-}" && -S "${SSH_AUTH_SOCK}" ]]; then
     mount_flags+=(-v "$SSH_AUTH_SOCK:/ssh-agent")
     auto_env+=(-e SSH_AUTH_SOCK=/ssh-agent)
+    agent_forwarded=1
   else
     warn "--git given but \$SSH_AUTH_SOCK is not a live socket on the host — ssh remotes stay unreachable"
   fi
@@ -708,6 +717,57 @@ elif [[ $forward_agent -eq 0 && -n "${SSH_AUTH_SOCK:-}" && -S "${SSH_AUTH_SOCK}"
   info "ssh agent withheld: fetch and push are unavailable in here (--git forwards it, --git-ro forwards a read-only token)"
 fi
 
+# buildah and podman run rootless: each starts by entering a user namespace
+# (newuidmap, the image's /etc/subuid range) and then mounts image layers
+# inside it. Docker's defaults refuse both steps, so --containers turns three of
+# them off, and leaves them on otherwise:
+#
+#   seccomp=unconfined      the default profile gates unshare(2) and mount(2)
+#                           on CAP_SYS_ADMIN, which this container never has.
+#                           It is all-or-nothing: a profile is an allowlist, so
+#                           the alternative is shipping a copy of Docker's.
+#   apparmor=unconfined     docker-default denies mount outright. Ignored on a
+#                           host without AppArmor; so is label=disable without
+#                           SELinux.
+#   systempaths=unconfined  `podman run` mounts a fresh /proc for its pid
+#                           namespace, and the kernel refuses that while
+#                           Docker's masks sit over parts of this one.
+#
+# None of that is a capability: the container user is still uid $HOST_UID with
+# an empty capability set, and nothing it starts is root outside its user
+# namespace. What does grow is the kernel surface it can reach — a process that
+# is root in its own namespace gets at code paths an unprivileged one cannot —
+# which is why this is a flag and not the default.
+#
+# Image storage goes on an anonymous volume: overlay cannot use the container's
+# own overlayfs root as an upper layer, and --rm deletes the volume with the
+# container, so pulled and built images go the same way as everything else.
+if [[ $containers -eq 1 ]]; then
+  security_flags+=(
+    --security-opt seccomp=unconfined
+    --security-opt apparmor=unconfined
+    --security-opt label=disable
+    --security-opt systempaths=unconfined
+  )
+  mount_flags+=(-v "$CONTAINER_HOME/.local/share/containers")
+fi
+
+# What the session can reach, for claude-sandbox-statusline. Tags describe what
+# was forwarded, not what was asked for: --git with a dead agent socket but a
+# netrc can only do what the netrc allows, so it reads git-ro.
+declare -a sandbox_tags=()
+if [[ $agent_forwarded -eq 1 ]]; then
+  sandbox_tags+=(git)
+elif [[ -n "$netrc_path" ]]; then
+  sandbox_tags+=(git-ro)
+else
+  sandbox_tags+=(no-git)
+fi
+[[ $containers -eq 0 ]] || sandbox_tags+=(containers)
+[[ $yolo -eq 0 ]]       || sandbox_tags+=(yolo)
+[[ "$NET" == bridge ]]  || sandbox_tags+=("net:$NET")
+auto_env+=(-e "CLAUDE_SANDBOX_FLAGS=${sandbox_tags[*]}")
+
 for v in TERM COLORTERM TZ; do
   [[ -n "${!v:-}" ]] && auto_env+=(-e "$v=${!v}")
 done
@@ -717,7 +777,9 @@ declare -a cmd=()
 if [[ $use_shell -eq 1 ]]; then
   cmd=(bash -l)
 else
-  cmd=(claude)
+  # --settings rather than the mounted ~/.claude/settings.json, which the host's
+  # own claude reads too. The script runs a statusLine of yours after its own.
+  cmd=(claude --settings '{"statusLine":{"type":"command","command":"claude-sandbox-statusline"}}')
   [[ $yolo -eq 1 ]] && cmd+=(--dangerously-skip-permissions)
   cmd+=(${add_dir_args[@]+"${add_dir_args[@]}"})
   cmd+=(${claude_args[@]+"${claude_args[@]}"})
@@ -739,6 +801,7 @@ exec docker run --rm --init \
   --network "$NET" \
   -e "HOME=$CONTAINER_HOME" \
   -w "$PROJECT_ROOT/$workdir_name" \
+  ${security_flags[@]+"${security_flags[@]}"} \
   "${mount_flags[@]}" \
   ${auto_env[@]+"${auto_env[@]}"} \
   ${env_flags[@]+"${env_flags[@]}"} \

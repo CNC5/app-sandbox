@@ -132,11 +132,12 @@ RUN set -eux; \
     ansible-lint --version; molecule --version; \
     ansible-navigator --version; yamllint --version
 
-# Nothing in here can start a container, so ansible-navigator's default (run
-# the playbook inside an execution environment under podman) fails on contact.
-# Run local instead; -e ANSIBLE_NAVIGATOR_EXECUTION_ENVIRONMENT=True if you have
-# wired a runtime in yourself. Its log defaults to ./ansible-navigator.log,
-# which is a file dropped in whatever repo you mounted; move it out of the way.
+# ansible-navigator's default is to run the playbook inside an execution
+# environment under podman, which only works when the launcher was given
+# --containers. Run local instead; -e ANSIBLE_NAVIGATOR_EXECUTION_ENVIRONMENT=True
+# alongside --containers to get the EE back. Its log defaults to
+# ./ansible-navigator.log, which is a file dropped in whatever repo you mounted;
+# move it out of the way.
 ENV ANSIBLE_NAVIGATOR_EXECUTION_ENVIRONMENT=False \
     ANSIBLE_NAVIGATOR_LOG_FILE=/tmp/ansible-navigator.log
 
@@ -160,6 +161,54 @@ RUN set -eux; \
     ln -sf /usr/local/bin/gh /usr/bin/gh; \
     rm -rf "/tmp/${tarball}" "/tmp/gh_${GH_VERSION}_linux_${gh_arch}"; \
     gh --version
+
+# --- rootless containers: buildah builds, podman runs ----------------------
+# The container user has no root and no docker socket, so images are built and
+# run in a user namespace instead: newuidmap (uidmap) maps the subuid range
+# granted further down, and inside it buildah and podman are root over the
+# image's files and nothing else. Neither can get that far under Docker's
+# default seccomp profile, which refuses unshare(2) — the launcher lifts that
+# with --containers, and without it both fail on their first namespace.
+#
+# Not kaniko: it unpacks every base image over its own /, which needs real root
+# and would flatten the toolchains in this image on the first build.
+#
+# Recommends are skipped as everywhere else, which drops passt, slirp4netns and
+# fuse-overlayfs on purpose. The two network helpers need /dev/net/tun, which
+# the sandbox does not have; containers share its network instead (netns =
+# "host" below), so --net none reaches them too. fuse-overlayfs is the fallback
+# for kernels without unprivileged overlay mounts (< 5.13); the storage the
+# launcher mounts is a real filesystem, so native overlay works there.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      buildah podman uidmap crun catatonit \
+ && rm -rf /var/lib/apt/lists/* \
+ && buildah --version && podman --version
+
+# Defaults for a container that is itself inside a container. Drop-ins, so the
+# Debian-shipped base files stay untouched:
+#   * no cgroup delegation and no systemd, so no cgroups and no journald;
+#   * the sandbox's network namespace, for the /dev/net/tun reason above;
+#   * chroot isolation for RUN steps — what buildah's own image ships, and the
+#     mode that needs the fewest nested namespaces;
+#   * short names resolve on docker.io only, so `FROM python:3.13` means what it
+#     means to docker instead of stopping to ask which registry.
+RUN set -eux; \
+    mkdir -p /etc/containers/containers.conf.d /etc/containers/registries.conf.d; \
+    printf '%s\n' \
+      '[containers]' \
+      'netns = "host"' \
+      'cgroups = "disabled"' \
+      'log_driver = "k8s-file"' \
+      '' \
+      '[engine]' \
+      'cgroup_manager = "cgroupfs"' \
+      'events_logger = "file"' \
+      > /etc/containers/containers.conf.d/50-claude-sandbox.conf; \
+    printf '%s\n' \
+      'unqualified-search-registries = ["docker.io"]' \
+      > /etc/containers/registries.conf.d/50-claude-sandbox.conf
+
+ENV BUILDAH_ISOLATION=chroot
 
 # --- Claude Code (native binary, checksum-verified) ------------------------
 # The official install.sh writes into $HOME, which the launcher replaces with a
@@ -200,6 +249,14 @@ RUN set -eux; \
     printf 'protocol=https\nhost=example.invalid\n\n' \
       | NETRC=/dev/null git-credential-netrc-ro get
 
+# --- status line -----------------------------------------------------------
+# Shows the launch configuration (--git, --git-ro, --containers, ...) under the
+# prompt. The launcher enables it per run with `claude --settings`.
+COPY claude-sandbox-statusline /usr/local/bin/claude-sandbox-statusline
+RUN set -eux; \
+    chmod 0755 /usr/local/bin/claude-sandbox-statusline; \
+    echo '{}' | CLAUDE_SANDBOX_FLAGS='git-ro containers' claude-sandbox-statusline
+
 # --- user ------------------------------------------------------------------
 RUN set -eux; \
     if ! getent group "${GID}" >/dev/null; then groupadd -g "${GID}" claude; fi; \
@@ -213,9 +270,21 @@ RUN set -eux; \
     fi; \
     mkdir -p /projects /home/claude/.npm-global /home/claude/go /home/claude/.gem \
              /home/claude/.cache /home/claude/.config /home/claude/.local/bin \
-             /home/claude/.ssh; \
+             /home/claude/.local/share/containers /home/claude/.ssh; \
     chown -R "${UID}:${GID}" /projects /home/claude; \
     chmod 0700 /home/claude/.ssh
+
+# 65536 subordinate ids for buildah/podman, so an image's own users (_apt,
+# nobody, ...) have somewhere to map. The range must not contain the user's own
+# uid/gid or the kernel rejects the map, so start above both when they are past
+# the usual 100000. XDG_RUNTIME_DIR is where podman keeps per-session state;
+# with no login session nothing else creates it.
+RUN set -eux; \
+    sub=100000; \
+    for id in "${UID}" "${GID}"; do [ "${id}" -lt "${sub}" ] || sub=$((id + 1)); done; \
+    echo "$(getent passwd "${UID}" | cut -d: -f1):${sub}:65536" > /etc/subuid; \
+    echo "$(getent passwd "${UID}" | cut -d: -f1):${sub}:65536" > /etc/subgid; \
+    install -d -m 0700 -o "${UID}" -g "${GID}" "/run/user/${UID}"
 
 ENV HOME=/home/claude \
     LANG=C.UTF-8 \
@@ -224,6 +293,7 @@ ENV HOME=/home/claude \
     NPM_CONFIG_PREFIX=/home/claude/.npm-global \
     GOPATH=/home/claude/go \
     GEM_HOME=/home/claude/.gem \
+    XDG_RUNTIME_DIR=/run/user/${UID} \
     PATH=/home/claude/.local/bin:/home/claude/.npm-global/bin:/home/claude/go/bin:/home/claude/.gem/bin:/usr/local/go/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
 
 # Login shells (`--shell`, `bash -lc`) source /etc/profile, which overwrites PATH
