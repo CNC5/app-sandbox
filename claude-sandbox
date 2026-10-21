@@ -10,8 +10,8 @@
 #   * The container runs as the calling user's uid:gid, so files it writes into
 #     mounted projects stay owned by you on the host.
 #   * The container itself is --rm and holds no state. Everything persistent
-#     lives in the host's ~/.claude, ~/.claude.json and the instance root, which
-#     are bind-mounted in.
+#     lives in the sandbox's own Claude Code config (never the host's ~/.claude)
+#     and the instance root, which are bind-mounted in.
 
 set -euo pipefail
 
@@ -21,9 +21,14 @@ PROG="$(basename "$SELF")"
 
 IMAGE="${CLAUDE_SANDBOX_IMAGE:-claude-sandbox:latest}"
 NET="${CLAUDE_SANDBOX_NET:-bridge}"
-CONFIG_DIR="${CLAUDE_SANDBOX_CONFIG_DIR:-$HOME/.claude}"
-CONFIG_JSON="${CLAUDE_SANDBOX_CONFIG_JSON:-$HOME/.claude.json}"
-INSTANCE_ROOT="${CLAUDE_SANDBOX_INSTANCE_ROOT:-${XDG_DATA_HOME:-$HOME/.local/share}/claude-sandbox/instances}"
+STATE_ROOT="${XDG_DATA_HOME:-$HOME/.local/share}/claude-sandbox"
+# The sandbox gets a Claude Code config of its own, not the host's ~/.claude:
+# that directory and ~/.claude.json name hooks, MCP servers and a statusLine
+# that the host's claude runs, so a writable mount of them would let the sandbox
+# put commands on the host.
+CONFIG_DIR="${CLAUDE_SANDBOX_CONFIG_DIR:-$STATE_ROOT/claude}"
+CONFIG_JSON="${CLAUDE_SANDBOX_CONFIG_JSON:-$STATE_ROOT/claude.json}"
+INSTANCE_ROOT="${CLAUDE_SANDBOX_INSTANCE_ROOT:-$STATE_ROOT/instances}"
 NETRC_FILE="${CLAUDE_SANDBOX_NETRC:-${XDG_CONFIG_HOME:-$HOME/.config}/claude-sandbox/netrc}"
 
 CONTAINER_HOME=/home/claude
@@ -145,38 +150,44 @@ repo_key() {
 
 instance_exists() { [[ -n "$1" && -e "$INSTANCE_ROOT/$1/.git" ]]; }
 
+# Host git over a tree the sandbox has written to. Hooks and fsmonitor are both
+# commands, so neither is honoured here. The read-only .git/config and
+# .git/hooks mounts below already keep the sandbox from setting them; this
+# covers trees it wrote to before those existed.
+hgit() { git -c core.hooksPath=/dev/null -c core.fsmonitor=false "$@"; }
+
 # --pull is the only thing allowed to change an existing tree, so it is timid on
 # purpose: fast-forward or nothing, never on top of work in progress. When it
 # refuses, the fix is an ordinary git command in --shell.
 pull_instance() {
   local dir="$1" git_dir branch remote upstream counts ahead behind state
-  git -C "$dir" rev-parse --is-inside-work-tree >/dev/null 2>&1 \
+  hgit -C "$dir" rev-parse --is-inside-work-tree >/dev/null 2>&1 \
     || die "--pull: $dir is not a git work tree"
-  git_dir="$(git -C "$dir" rev-parse --absolute-git-dir)"
+  git_dir="$(hgit -C "$dir" rev-parse --absolute-git-dir)"
   for state in rebase-merge rebase-apply MERGE_HEAD CHERRY_PICK_HEAD REVERT_HEAD BISECT_LOG; do
     if [[ -e "$git_dir/$state" ]]; then
       die "--pull: instance '$instance_id' has an unfinished operation ($state) — sort it out in --shell first"
     fi
   done
-  branch="$(git -C "$dir" symbolic-ref --quiet --short HEAD)" \
+  branch="$(hgit -C "$dir" symbolic-ref --quiet --short HEAD)" \
     || die "--pull: instance '$instance_id' is on a detached HEAD"
   # Untracked files deliberately do not block a fast-forward: git already
   # refuses one that would clobber an untracked file, with a better message.
-  [[ -z "$(git -C "$dir" status --porcelain --untracked-files=no)" ]] \
+  [[ -z "$(hgit -C "$dir" status --porcelain --untracked-files=no)" ]] \
     || die "--pull: instance '$instance_id' has uncommitted changes — commit or stash them first"
-  remote="$(git -C "$dir" config --get "branch.$branch.remote" 2>/dev/null || echo origin)"
+  remote="$(hgit -C "$dir" config --get "branch.$branch.remote" 2>/dev/null || echo origin)"
   info "fetching $remote in $dir"
-  git -C "$dir" fetch --prune --tags "$remote" || die "--pull: fetch from $remote failed"
-  upstream="$(git -C "$dir" rev-parse --symbolic-full-name --verify --quiet '@{upstream}')" \
+  hgit -C "$dir" fetch --prune --tags "$remote" || die "--pull: fetch from $remote failed"
+  upstream="$(hgit -C "$dir" rev-parse --symbolic-full-name --verify --quiet '@{upstream}')" \
     || die "--pull: branch '$branch' has no upstream to fast-forward from"
-  counts="$(git -C "$dir" rev-list --left-right --count "HEAD...@{upstream}")"
+  counts="$(hgit -C "$dir" rev-list --left-right --count "HEAD...@{upstream}")"
   ahead="${counts%%[[:space:]]*}"; behind="${counts##*[[:space:]]}"
   if [[ "$behind" -eq 0 ]]; then
     info "$branch is already up to date"
   elif [[ "$ahead" -gt 0 ]]; then
     die "--pull: '$branch' has diverged from ${upstream#refs/remotes/} ($ahead local, $behind remote) — merge or rebase it yourself"
   else
-    git -C "$dir" merge --ff-only '@{upstream}' || die "--pull: fast-forward failed"
+    hgit -C "$dir" merge --ff-only '@{upstream}' || die "--pull: fast-forward failed"
   fi
 }
 
@@ -190,10 +201,10 @@ list_instances() {
   for dir in "$INSTANCE_ROOT"/*/; do
     dir="${dir%/}"; id="${dir##*/}"
     [[ -e "$dir/.git" ]] || continue
-    origin="$(git -C "$dir" remote get-url origin 2>/dev/null || echo -)"
-    branch="$(git -C "$dir" symbolic-ref --quiet --short HEAD 2>/dev/null || echo 'detached')"
+    origin="$(hgit -C "$dir" remote get-url origin 2>/dev/null || echo -)"
+    branch="$(hgit -C "$dir" symbolic-ref --quiet --short HEAD 2>/dev/null || echo 'detached')"
     dirty=""
-    [[ -z "$(git -C "$dir" status --porcelain 2>/dev/null)" ]] || dirty=" *"
+    [[ -z "$(hgit -C "$dir" status --porcelain 2>/dev/null)" ]] || dirty=" *"
     printf '%-24s %-18s %s%s\n' "$id" "$branch" "$origin" "$dirty"
   done
   shopt -u nullglob
@@ -207,9 +218,9 @@ remove_instance() {
   dir="$INSTANCE_ROOT/$id"
   [[ -e "$dir/.git" ]] || die "no instance '$id' in $INSTANCE_ROOT"
   if [[ $force -eq 0 ]]; then
-    [[ -z "$(git -C "$dir" status --porcelain)" ]] \
+    [[ -z "$(hgit -C "$dir" status --porcelain)" ]] \
       || die "instance '$id' has uncommitted or untracked files — look at $dir, or use --force"
-    unpushed="$(git -C "$dir" log --branches --not --remotes --format=%h -1 2>/dev/null || true)"
+    unpushed="$(hgit -C "$dir" log --branches --not --remotes --format=%h -1 2>/dev/null || true)"
     [[ -z "$unpushed" ]] \
       || die "instance '$id' has commits that are on no remote — push them, or use --force"
   fi
@@ -249,8 +260,9 @@ Sandbox options:
                           combinable with --git, which can push.
       --containers        Let buildah and podman build and run images inside
                           the sandbox, rootless. Lifts Docker's seccomp,
-                          AppArmor and /proc masking for this container, and
-                          gives it throwaway image storage.
+                          AppArmor and /proc masking for this container,
+                          keeps setuid working (newuidmap), and gives it
+                          throwaway image storage.
       --yolo              Add --dangerously-skip-permissions.
       --shell             Start an interactive bash shell instead of claude.
   -e, --env VAR[=VALUE]   Pass an environment variable through. Repeatable.
@@ -291,7 +303,8 @@ Use -- to stop sandbox option parsing and forward the rest untouched.
 
 Environment:
   CLAUDE_SANDBOX_IMAGE, CLAUDE_SANDBOX_NET,
-  CLAUDE_SANDBOX_CONFIG_DIR, CLAUDE_SANDBOX_CONFIG_JSON,
+  CLAUDE_SANDBOX_CONFIG_DIR (default: $CONFIG_DIR)
+  CLAUDE_SANDBOX_CONFIG_JSON (default: $CONFIG_JSON)
   CLAUDE_SANDBOX_INSTANCE_ROOT (default: $INSTANCE_ROOT)
   CLAUDE_SANDBOX_NETRC (default: $NETRC_FILE)
 EOF
@@ -491,7 +504,7 @@ if [[ -n "$instance_id" ]]; then
   else
     # Existing instance: the tree is reused exactly as it is. That is the whole
     # point of an instance — work in progress survives. Only --pull may touch it.
-    origin_url="$(git -C "$instance_dir" remote get-url origin 2>/dev/null || true)"
+    origin_url="$(hgit -C "$instance_dir" remote get-url origin 2>/dev/null || true)"
     if [[ -n "$repo_url" && -n "$origin_url" ]]; then
       if [[ "$(repo_key "$repo_url")" != "$(repo_key "$origin_url")" ]]; then
         die "instance '$instance_id' is a clone of $origin_url, not $repo_url — give it its own id: $PROG <url> <id>"
@@ -500,12 +513,12 @@ if [[ -n "$instance_id" ]]; then
       fi
     fi
     if [[ -n "$repo_branch" ]]; then
-      cur_branch="$(git -C "$instance_dir" symbolic-ref --quiet --short HEAD 2>/dev/null || true)"
+      cur_branch="$(hgit -C "$instance_dir" symbolic-ref --quiet --short HEAD 2>/dev/null || true)"
       [[ "$cur_branch" == "$repo_branch" ]] || \
         die "--branch applies to the initial clone only; instance '$instance_id' is on ${cur_branch:-a detached HEAD}"
     fi
     [[ $do_pull -eq 0 ]] || pull_instance "$instance_dir"
-    info "reusing instance $instance_id ($(git -C "$instance_dir" symbolic-ref --quiet --short HEAD 2>/dev/null || echo 'detached HEAD'), $instance_dir)"
+    info "reusing instance $instance_id ($(hgit -C "$instance_dir" symbolic-ref --quiet --short HEAD 2>/dev/null || echo 'detached HEAD'), $instance_dir)"
   fi
 
   [[ -z "$lock_fd" ]] || exec {lock_fd}>&-
@@ -522,6 +535,22 @@ fi
 declare -a mount_flags=()
 declare -A used_names=()
 
+# A mounted repo is read-write except for .git/config and .git/hooks. Both can
+# name commands, host git runs them — the launcher's own --pull and
+# --list-instances, your push after review — and neither shows up in the diff
+# you review. A file bind mount cannot be renamed over, so `git config` writes
+# (git remote add, push -u) fail in here; do those on the host.
+protect_git() {
+  local src="$1" dst="$2"
+  [[ -d "$src/.git" ]] || return 0
+  if [[ -f "$src/.git/config" ]]; then
+    mount_flags+=(-v "$src/.git/config:$dst/.git/config:ro")
+  fi
+  # Create it first: an absent hooks dir would be the sandbox's to create.
+  mkdir -p "$src/.git/hooks"
+  mount_flags+=(-v "$src/.git/hooks:$dst/.git/hooks:ro")
+}
+
 host_pwd="$(pwd -P)"
 if [[ -n "$instance_id" ]]; then
   # The clone is the project: $PWD is not mounted at all, so nothing outside the
@@ -536,6 +565,7 @@ else
 fi
 used_names["$workdir_name"]="$project_src"
 mount_flags+=(-v "$project_src:$PROJECT_ROOT/$workdir_name")
+protect_git "$project_src" "$PROJECT_ROOT/$workdir_name"
 
 declare -a add_dir_args=()
 for spec in ${extra_mounts[@]+"${extra_mounts[@]}"}; do
@@ -561,14 +591,19 @@ for spec in ${extra_mounts[@]+"${extra_mounts[@]}"}; do
   fi
   used_names["$name"]="$path"
   mount_flags+=(-v "$path:$PROJECT_ROOT/$name")
+  protect_git "$path" "$PROJECT_ROOT/$name"
   add_dir_args+=(--add-dir "$PROJECT_ROOT/$name")
 done
 
 # --- persistent Claude Code state -----------------------------------------
 # Bind-mounting a missing source makes Docker create a directory, which would
-# break .claude.json, so make sure both exist with the right type first.
-mkdir -p "$CONFIG_DIR"
-[[ -e "$CONFIG_JSON" ]] || printf '{}\n' > "$CONFIG_JSON"
+# break .claude.json, so make sure both exist with the right type first. They
+# hold the sandbox's Claude login, hence the umask.
+if [[ ! -e "$CONFIG_JSON" ]]; then
+  ( umask 077; mkdir -p "$(dirname "$CONFIG_JSON")"; printf '{}\n' > "$CONFIG_JSON" )
+  info "new sandbox config in $CONFIG_DIR — log in once; host sessions and settings are not shared"
+fi
+( umask 077; mkdir -p "$CONFIG_DIR" )
 [[ -f "$CONFIG_JSON" ]] || die "$CONFIG_JSON exists but is not a regular file"
 
 mount_flags+=(-v "$CONFIG_DIR:$CONTAINER_HOME/.claude")
@@ -593,7 +628,7 @@ mount_flags+=(-v "$CONFIG_JSON:$CONTAINER_HOME/.claude.json")
 # would actually use for the directory we are about to mount as the project and
 # forward it instead. Override with -e GIT_AUTHOR_NAME=... — the launcher's own
 # values are emitted first precisely so that yours win.
-git_id() { git -C "$project_src" config --get "$1" 2>/dev/null || true; }
+git_id() { hgit -C "$project_src" config --get "$1" 2>/dev/null || true; }
 git_name="$(git_id user.name)"
 git_email="$(git_id user.email)"
 if [[ -n "$git_name" ]]; then
@@ -750,7 +785,14 @@ if [[ $containers -eq 1 ]]; then
     --security-opt systempaths=unconfined
   )
   mount_flags+=(-v "$CONTAINER_HOME/.local/share/containers")
+else
+  # Nothing in the default sandbox needs a capability or a setuid binary, so
+  # take both away. --containers cannot: newuidmap is setuid root.
+  security_flags+=(--cap-drop ALL --security-opt no-new-privileges)
 fi
+# A fork bomb stays in here. Threads count, so leave room for make -j and Go;
+# --docker-arg --pids-limit=N comes later and wins.
+security_flags+=(--pids-limit 4096)
 
 # What the session can reach, for claude-sandbox-statusline. Tags describe what
 # was forwarded, not what was asked for: --git with a dead agent socket but a

@@ -5,9 +5,10 @@ Run Claude Code inside a throwaway Docker container, without it feeling like one
 - The current directory is mounted at `/projects/<name>` and becomes the working directory.
 - The container runs as **your** uid:gid, so files Claude writes stay owned by you — no root-squashed
   permissions to clean up afterwards.
-- Containers are `--rm` and store nothing. All state lives in the host's `~/.claude` and
-  `~/.claude.json`, which are bind-mounted in — so `claude-sandbox --resume` works across containers,
-  and you never have to log in again inside one.
+- Containers are `--rm` and store nothing. All state lives in a Claude Code config of the sandbox's
+  own, `~/.local/share/claude-sandbox/claude{,.json}`, which is bind-mounted in — so
+  `claude-sandbox --resume` works across containers, and you log in once rather than every run.
+  The host's `~/.claude` is never mounted (see [Caveats](#caveats)).
 - **No git credential is forwarded**, so the sandbox cannot push. Review the diff on the host and
   push from there, or pass `--git` to hand it the ssh agent.
 - Extra directories can be mounted alongside the project with `-m`.
@@ -104,10 +105,15 @@ blocked, it is simply impossible: nothing in there can authenticate.
 
 That is the point of putting the boundary here rather than anywhere more convenient. A `pre-push`
 hook loses to `--no-verify`, a `remote.pushurl` loses to `git push <url> HEAD`, and a deny rule in
-`~/.claude/settings.json` loses to the fact that `~/.claude` is a read-write mount (and to
+`settings.json` loses to the fact that the sandbox's Claude config is a read-write mount (and to
 `--yolo`). Anything with a shell in the container can undo all three. It cannot conjure a key.
 
-So the review gate is real: Claude commits, you read the diff on the host, and you push.
+So the review gate is real: Claude commits, you read the diff on the host, and you push. What the
+diff cannot show you is `.git/config` and `.git/hooks`, which name commands that host git runs —
+so those two are mounted read-only, in the project and in every `-m` mount that is a repo, and
+the launcher's own host git (`--pull`, `--list-instances`, `--rm-instance`) ignores hooks and
+`core.fsmonitor` regardless. The cost is that `git config` writes fail in the sandbox
+(`git remote add`, `git push -u`); do those on the host.
 
 ```sh
 claude-sandbox fix-42                       # works, commits, cannot push
@@ -264,20 +270,24 @@ A bare word is only treated as an instance id if that instance already exists. U
 
 ## How `--resume` survives ephemeral containers
 
-Claude Code keys session history off the absolute working directory: `~/.claude/projects/` contains
+Claude Code keys session history off the absolute working directory: the config dir's `projects/` contains
 one directory per project, named by the path with `/` replaced by `-`. Because the launcher always
 mounts the project at the same in-container path, every run of the same project resolves to the same
-key — `/projects/myapp` → `~/.claude/projects/-projects-myapp/` — and that directory lives on the
-host, so the next container sees the previous one's sessions.
+key — `/projects/myapp` → `projects/-projects-myapp/` — and that directory lives on the host, so
+the next container sees the previous one's sessions.
 
-Prompt history (up-arrow) is global, in `~/.claude/history.jsonl`, which is inside the same mount.
+Prompt history (up-arrow) is global, in `history.jsonl`, which is inside the same mount.
+
+Sessions from before the sandbox had its own config are still in the host's `~/.claude/projects/`.
+To carry them over, copy the `-projects-*` directories into
+`~/.local/share/claude-sandbox/claude/projects/`.
 
 **The mount name is the project identity, not the host path.** Two different host directories with
 the same basename share session history. Pass `-w othername` (or `-m dir:othername`) when you want
 them kept apart.
 
 A repo instance works the same way, with the instance id in place of the mount name:
-`/projects/fix-42` → `~/.claude/projects/-projects-fix-42/`. Since the clone persists too, both
+`/projects/fix-42` → `projects/-projects-fix-42/`. Since the clone persists too, both
 halves of a session — the tree and the conversation — survive the container.
 
 ## What's in the image
@@ -300,9 +310,9 @@ Debian trixie, plus:
 - `git-credential-netrc-ro`, registered in `/etc/gitconfig` — the git half of
   [`--git-ro`](#reads-without-writes), and inert without a netrc to read
 
-Auto-update is disabled (`DISABLE_AUTOUPDATER=1`). Since `~/.claude` is shared with the host, an
-in-container update would churn your real config dir and re-download the binary on every run. The
-image is the update unit — `claude-sandbox --build` pulls the current release.
+Auto-update is disabled (`DISABLE_AUTOUPDATER=1`). The config dir outlives every container, so an
+in-container update would churn it and re-download the binary on every run. The image is the update
+unit — `claude-sandbox --build` pulls the current release.
 
 ## Host integration
 
@@ -342,9 +352,16 @@ image is the update unit — `claude-sandbox --build` pulls the current release.
 
 ## Caveats
 
-- `~/.claude` is shared **read-write** with the host. Settings, plugins, skills, credentials, and
-  history are all shared. The container is an isolation boundary for the *filesystem*, not for your
-  Claude Code configuration — a sandboxed Claude can edit your global settings.
+- The host's `~/.claude` and `~/.claude.json` are **not** mounted. They name hooks, MCP servers and
+  a status line that the host's `claude` runs, so a sandbox that could write them could run
+  commands on the host. The sandbox has its own config instead (`$CLAUDE_SANDBOX_CONFIG_DIR`,
+  `$CLAUDE_SANDBOX_CONFIG_JSON`), with its own login, settings, plugins and history. Pointing those
+  back at `~/.claude` works, and gives that boundary up.
+- The default container has no capabilities and `no-new-privileges`, so setuid binaries do nothing.
+  `--containers` cannot have either, since rootless podman needs setuid `newuidmap`. Both modes cap
+  processes at 4096 (`--docker-arg --pids-limit=N` to change it).
+- The status line only chains to a `statusLine` in the sandbox's user-level `settings.json`, never
+  one from the project's `.claude/`.
 - **Instances are persistent state**, and the `--rm` promise above does not cover them: the clones
   outlive every container and are yours to manage with `--list-instances` / `--rm-instance` (or
   `rm -rf` on the directory). Two repos with the same basename need an explicit id — the launcher

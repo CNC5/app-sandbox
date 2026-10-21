@@ -26,14 +26,14 @@ for tag in ${CLAUDE_SANDBOX_FLAGS:-}; do
 done
 printf '\033[2msandbox\033[0m%s' "$out"
 
-# First statusLine in the order Claude Code would have chosen it, had --settings
-# not won: local project, shared project, user.
+# The user-level one only. A statusLine from the project's own .claude/ is a
+# command out of the repo, and running it here would skip Claude Code's
+# trust prompt for that folder.
 user_cmd=""
-for f in .claude/settings.local.json .claude/settings.json "$HOME/.claude/settings.json"; do
-  [ -r "$f" ] || continue
+f="$HOME/.claude/settings.json"
+if [ -r "$f" ]; then
   user_cmd="$(jq -r '.statusLine.command // empty' "$f" 2>/dev/null)"
-  [ -z "$user_cmd" ] || break
-done
+fi
 case "$user_cmd" in
   ''|*claude-sandbox-statusline*) ;;
   *)
