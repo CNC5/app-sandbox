@@ -18,7 +18,7 @@ input="$(cat)"
 out=""
 for tag in ${CLAUDE_SANDBOX_FLAGS:-}; do
   case "$tag" in
-    git|yolo)   color='1;33' ;;   # can push / skips permission prompts
+    git|identities*|yolo) color='1;33' ;;   # can push / skips permission prompts
     containers) color='33' ;;     # seccomp and AppArmor lifted
     *)          color='2' ;;
   esac

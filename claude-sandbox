@@ -20,7 +20,13 @@ SCRIPT_DIR="$(dirname "$SELF")"
 PROG="$(basename "$SELF")"
 
 IMAGE="${CLAUDE_SANDBOX_IMAGE:-claude-sandbox:latest}"
-NET="${CLAUDE_SANDBOX_NET:-bridge}"
+# Empty means "not chosen": the default is the host bridge below, unless
+# --no-bridge asks for docker's own. Resolved after argument parsing.
+NET="${CLAUDE_SANDBOX_NET:-}"
+BRIDGE="${CLAUDE_SANDBOX_BRIDGE:-br-sandbox}"
+BRIDGE_SUBNET="${CLAUDE_SANDBOX_BRIDGE_SUBNET:-}"
+ALLOWED_IPS="${CLAUDE_SANDBOX_ALLOWED_IPS:-}"
+ALLOWED_IPS_FILE="${CLAUDE_SANDBOX_ALLOWED_IPS_FILE:-${XDG_CONFIG_HOME:-$HOME/.config}/claude-sandbox/allowed-ips}"
 STATE_ROOT="${XDG_DATA_HOME:-$HOME/.local/share}/claude-sandbox"
 # The sandbox gets a Claude Code config of its own, not the host's ~/.claude:
 # that directory and ~/.claude.json name hooks, MCP servers and a statusLine
@@ -42,6 +48,9 @@ forward_agent=0   # --git: forward the ssh agent, i.e. allow writes to remotes
 use_netrc=0       # --git-ro: forward a netrc the forge has scoped to reads
 netrc_src=""      # --git-ro=FILE overriding $NETRC_FILE
 containers=0      # --containers: let buildah/podman build and run images
+use_bridge=1      # attach to the host bridge; --no-bridge or --net turns it off
+ip_check=1        # refuse to start unless the exit IP is on the allowlist
+exit_ip=""
 workdir_name=""
 
 repo_url=""
@@ -61,6 +70,7 @@ declare -a auto_env=()       # launcher-derived -e flags; emitted before the use
 declare -a claude_args=()
 declare -a docker_extra=()
 declare -a security_flags=() # --containers relaxations
+declare -a ssh_hosts=()      # --ssh-hosts, validated
 
 die() { printf '%s: %s\n' "$PROG" "$*" >&2; exit 1; }
 warn() { printf '%s: %s\n' "$PROG" "$*" >&2; }
@@ -230,6 +240,96 @@ remove_instance() {
   info "session history for $PROJECT_ROOT/$id remains in $CONFIG_DIR/projects/-projects-$id"
 }
 
+# --ssh-hosts takes a comma list and may repeat. Names go into a generated ssh
+# config, so allow only what a hostname or ~/.ssh/config alias can contain.
+add_ssh_hosts() {
+  local h list
+  IFS=, read -ra list <<< "$1"
+  for h in "${list[@]}"; do
+    [[ -n "$h" ]] || continue
+    [[ "$h" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || die "--ssh-hosts: not a usable host name: $h"
+    ssh_hosts+=("$h")
+  done
+}
+
+# a.b.c.d -> integer; fails on anything that is not dotted-quad IPv4.
+ip4_to_int() {
+  local a b c d
+  [[ "$1" =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$ ]] || return 1
+  a=${BASH_REMATCH[1]} b=${BASH_REMATCH[2]} c=${BASH_REMATCH[3]} d=${BASH_REMATCH[4]}
+  (( a < 256 && b < 256 && c < 256 && d < 256 )) || return 1
+  printf '%d' $(( (a << 24) | (b << 16) | (c << 8) | d ))
+}
+
+# Is IP $1 covered by the allowlist entry $2 (an address or an IPv4 CIDR)?
+ip_matches() {
+  local ip="$1" entry="$2" net bits ipn netn mask
+  if [[ "$entry" != */* ]]; then [[ "$ip" == "$entry" ]]; return; fi
+  net="${entry%/*}"; bits="${entry#*/}"
+  [[ "$bits" =~ ^[0-9]+$ ]] && (( bits <= 32 )) || return 1
+  ipn="$(ip4_to_int "$ip")" && netn="$(ip4_to_int "$net")" || return 1
+  mask=$(( bits == 0 ? 0 : (0xFFFFFFFF << (32 - bits)) & 0xFFFFFFFF ))
+  (( (ipn & mask) == (netn & mask) ))
+}
+
+# Fill the allowlist from the environment, else the file. Fails closed: an
+# enabled check with nothing to compare against refuses to start.
+declare -a allowed_ips=()
+load_allowed_ips() {
+  local line f="${ALLOWED_IPS_FILE/#\~/$HOME}" list e
+  if [[ -n "$ALLOWED_IPS" ]]; then
+    IFS=, read -ra list <<< "$ALLOWED_IPS"
+    for e in "${list[@]}"; do e="${e//[[:space:]]/}"; [[ -z "$e" ]] || allowed_ips+=("$e"); done
+  elif [[ -f "$f" ]]; then
+    while IFS= read -r line || [[ -n "$line" ]]; do
+      line="${line%%#*}"; line="${line//[[:space:]]/}"
+      [[ -z "$line" ]] || allowed_ips+=("$line")
+    done < "$f"
+  fi
+  [[ ${#allowed_ips[@]} -gt 0 ]] || die "exit-IP check is on but no allowed IPs are configured. Set \$CLAUDE_SANDBOX_ALLOWED_IPS or list one IP/CIDR per line in $f (or pass --no-ip-check)."
+}
+
+# Ask ip-api.com what address the sandbox network exits from. It runs in a
+# throwaway container on the network the sandbox will use, so it sees the real
+# path (bridge, egress interface, any VPN on it) and not the host's. The free
+# endpoint is HTTP only. Every failure is a refusal.
+check_exit_ip() {
+  local body ip e
+  load_allowed_ips
+  body="$(docker run --rm --network "$NET" --cap-drop ALL --security-opt no-new-privileges \
+            --user "$HOST_UID:$HOST_GID" "$IMAGE" \
+            curl -fsS --max-time 10 'http://ip-api.com/json?fields=status,message,query' 2>&1)" \
+    || die "exit-IP check: could not reach ip-api.com from network '$NET': $body"
+  [[ "$body" =~ \"status\":\"success\" ]] || die "exit-IP check: ip-api.com did not report success: $body"
+  [[ "$body" =~ \"query\":\"([^\"]+)\" ]] || die "exit-IP check: no address in ip-api.com reply: $body"
+  ip="${BASH_REMATCH[1]}"
+  for e in "${allowed_ips[@]}"; do
+    if ip_matches "$ip" "$e"; then exit_ip="$ip"; info "exit IP $ip is allowed ($e)"; return 0; fi
+  done
+  die "exit IP $ip is not in the allowed list — refusing to start. Check where network '$NET' routes, or the allowlist."
+}
+
+# Attach to an existing host bridge through a docker network that does not
+# masquerade: the bridge owns routing to its egress interface.
+ensure_bridge_net() {
+  local have
+  [[ "$BRIDGE" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,14}$ ]] || die "not a usable bridge interface name: $BRIDGE"
+  [[ -d "/sys/class/net/$BRIDGE/bridge" ]] || \
+    die "no bridge interface '$BRIDGE' on this host. Create it (with an egress interface), pick another with --bridge, or use --no-bridge / --net."
+  if have="$(docker network inspect -f '{{index .Options "com.docker.network.bridge.name"}}' "$NET" 2>/dev/null)"; then
+    [[ "$have" == "$BRIDGE" ]] || die "docker network '$NET' exists but is bound to '${have:-a default docker bridge}', not '$BRIDGE'"
+    return 0
+  fi
+  local -a sub=()
+  [[ -z "$BRIDGE_SUBNET" ]] || sub=(--subnet "$BRIDGE_SUBNET")
+  info "creating docker network $NET on bridge $BRIDGE"
+  docker network create -d bridge \
+    -o "com.docker.network.bridge.name=$BRIDGE" \
+    -o com.docker.network.bridge.enable_ip_masquerade=false \
+    ${sub[@]+"${sub[@]}"} "$NET" >/dev/null \
+    || die "could not create docker network $NET on $BRIDGE"
+}
+
 usage() {
   cat <<EOF
 Usage: $PROG [sandbox options] [claude args...]
@@ -263,10 +363,27 @@ Sandbox options:
                           AppArmor and /proc masking for this container,
                           keeps setuid working (newuidmap), and gives it
                           throwaway image storage.
+      --ssh-hosts H[,H...]
+                          Make these ssh hosts usable in the sandbox. Each is
+                          resolved with 'ssh -G' on the host (HostName, User,
+                          Port); identity files that exist are loaded into a
+                          dedicated ssh-agent holding only those keys, whose
+                          socket is forwarded. The key files themselves are
+                          never mounted. Repeatable. Not combinable with --git.
       --yolo              Add --dangerously-skip-permissions.
       --shell             Start an interactive bash shell instead of claude.
   -e, --env VAR[=VALUE]   Pass an environment variable through. Repeatable.
-      --net MODE          Docker network mode (default: $NET; e.g. none).
+      --net MODE          Docker network mode (e.g. none). Replaces the bridge.
+      --bridge NAME       Host bridge interface to attach to (default: $BRIDGE).
+                          The bridge is expected to route to an egress
+                          interface itself; the sandbox is attached to it with
+                          a docker network and masquerading left to the bridge.
+      --no-bridge         Use docker's own default bridge network instead.
+      --no-ip-check       Skip the exit-IP check. By default the sandbox asks
+                          ip-api.com, from inside the sandbox network, what its
+                          exit IP is and refuses to start unless it is in the
+                          allowlist (\$CLAUDE_SANDBOX_ALLOWED_IPS, comma
+                          separated, or the file below; IPs and IPv4 CIDRs).
       --image TAG         Image to use (default: $IMAGE).
       --build             (Re)build the image before running. Use this to
                           update Claude Code — the image is the update unit.
@@ -303,6 +420,10 @@ Use -- to stop sandbox option parsing and forward the rest untouched.
 
 Environment:
   CLAUDE_SANDBOX_IMAGE, CLAUDE_SANDBOX_NET,
+  CLAUDE_SANDBOX_BRIDGE (default: $BRIDGE)
+  CLAUDE_SANDBOX_BRIDGE_SUBNET (optional; used when creating the docker network)
+  CLAUDE_SANDBOX_ALLOWED_IPS (comma separated; overrides the file)
+  CLAUDE_SANDBOX_ALLOWED_IPS_FILE (default: $ALLOWED_IPS_FILE)
   CLAUDE_SANDBOX_CONFIG_DIR (default: $CONFIG_DIR)
   CLAUDE_SANDBOX_CONFIG_JSON (default: $CONFIG_JSON)
   CLAUDE_SANDBOX_INSTANCE_ROOT (default: $INSTANCE_ROOT)
@@ -329,6 +450,16 @@ while [[ $# -gt 0 ]]; do
       [[ $# -ge 2 ]] || die "$1 requires an argument"
       NET="$2"; shift 2 ;;
     --net=*)     NET="${1#*=}"; shift ;;
+    --bridge)
+      [[ $# -ge 2 ]] || die "$1 requires an argument"
+      BRIDGE="$2"; shift 2 ;;
+    --bridge=*)  BRIDGE="${1#*=}"; shift ;;
+    --no-bridge) use_bridge=0; shift ;;
+    --no-ip-check) ip_check=0; shift ;;
+    --ssh-hosts)
+      [[ $# -ge 2 ]] || die "$1 requires an argument"
+      add_ssh_hosts "$2"; shift 2 ;;
+    --ssh-hosts=*) add_ssh_hosts "${1#*=}"; shift ;;
     --image)
       [[ $# -ge 2 ]] || die "$1 requires an argument"
       IMAGE="$2"; shift 2 ;;
@@ -398,6 +529,14 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+# The default network is the host bridge. An explicit --net / $CLAUDE_SANDBOX_NET
+# takes its place; --no-bridge falls back to docker's own bridge network.
+bridge_attached=0
+if [[ -z "$NET" ]]; then
+  if [[ $use_bridge -eq 1 ]]; then NET="claude-sandbox-$BRIDGE"; bridge_attached=1
+  else NET=bridge; fi
+fi
+
 # --- repo instances --------------------------------------------------------
 # A repo instance is a persistent host directory holding a clone, bind-mounted
 # at /projects/<id>. It replaces the $PWD mount entirely: the clone *is* the
@@ -459,6 +598,24 @@ if [[ -n "$img_uid" && ( "$img_uid" != "$HOST_UID" || "$img_gid" != "$HOST_GID" 
   warn "image $IMAGE was built for ${img_uid}:${img_gid} but you are ${HOST_UID}:${HOST_GID};"
   warn "files stay correctly owned, but the container user will be unnamed."
   warn "run '$PROG --build' to rebuild for your ids."
+fi
+
+# --- network ---------------------------------------------------------------
+# Before the clone and the mounts, so a refusal costs nothing. It needs the
+# image (for curl), hence after the build.
+[[ $bridge_attached -eq 0 ]] || ensure_bridge_net
+for a in ${docker_extra[@]+"${docker_extra[@]}"}; do
+  case "$a" in
+    --network|--network=*|--net|--net=*)
+      warn "--docker-arg $a overrides the sandbox network; the exit-IP check ran against '$NET', not that." ;;
+  esac
+done
+if [[ $ip_check -eq 1 ]]; then
+  if [[ "$NET" == none ]]; then
+    warn "--net none: no exit to check, skipping the exit-IP check"
+  else
+    check_exit_ip
+  fi
 fi
 
 # --- clone / update the instance -------------------------------------------
@@ -752,6 +909,96 @@ elif [[ $forward_agent -eq 0 && -n "${SSH_AUTH_SOCK:-}" && -S "${SSH_AUTH_SOCK}"
   info "ssh agent withheld: fetch and push are unavailable in here (--git forwards it, --git-ro forwards a read-only token)"
 fi
 
+# --ssh-hosts: make the listed hosts usable in here. ~/.ssh/config is still not
+# mounted — a minimal one is generated from what `ssh -G` resolves on the host,
+# so aliases and per-host users and ports carry over without ProxyJump hosts or
+# key paths that mean nothing in the container.
+#
+# Identity files are the sensitive part. They are loaded into a dedicated agent
+# started here, holding only the keys of the listed hosts; its socket is what
+# gets forwarded. The private keys are never mounted, so the sandbox can use
+# them but not read them, and the host's own agent stays withheld. Each host's
+# stanza names the public keys of its own identity files with IdentitiesOnly, so
+# a host is offered only the keys that ssh would have offered it on the host.
+#
+# The agent has to be killed when the container exits, which the final exec
+# would prevent — so in this case docker runs as a child instead.
+ssh_dir=""
+ssh_agent_pid=""
+declare -a ssh_id_hosts=() ssh_plain_hosts=() ssh_id_paths=()
+cleanup_ssh() {
+  [[ -z "$ssh_agent_pid" ]] || kill "$ssh_agent_pid" 2>/dev/null || true
+  [[ -z "$ssh_dir" ]] || rm -rf "$ssh_dir"
+}
+if [[ ${#ssh_hosts[@]} -gt 0 ]]; then
+  [[ $forward_agent -eq 0 ]] || \
+    die "--ssh-hosts and --git contradict each other: --git forwards your whole agent, --ssh-hosts a dedicated one holding only the listed hosts' keys. Pick one."
+  [[ $use_netrc -eq 0 ]] || \
+    warn "--git-ro with --ssh-hosts: an ssh identity can push, so the sandbox is no longer read-only"
+  command -v ssh >/dev/null 2>&1 || die "--ssh-hosts needs ssh on the host"
+  ssh_dir="$(mktemp -d "${XDG_RUNTIME_DIR:-/tmp}/claude-sandbox-ssh.XXXXXX")"
+  trap cleanup_ssh EXIT
+  trap 'exit 143' TERM HUP
+  mkdir "$ssh_dir/ids"
+  ssh_cfg="$ssh_dir/config"; : > "$ssh_cfg"; chmod 600 "$ssh_cfg"
+  ssh_sock="$ssh_dir/agent.sock"
+  declare -A seen_host=() key_index=()
+  for h in "${ssh_hosts[@]}"; do
+    [[ -z "${seen_host[$h]:-}" ]] || continue
+    seen_host[$h]=1
+    resolved="$(ssh -G "$h" 2>/dev/null)" || die "--ssh-hosts: 'ssh -G $h' failed"
+    hn=""; hu=""; hp=""; declare -a hid=()
+    while read -r k v; do
+      case "$k" in
+        hostname) hn="$v" ;;
+        user)     hu="$v" ;;
+        port)     hp="$v" ;;
+        identityfile)
+          f="${v/#\~/$HOME}"
+          [[ -f "$f" ]] && hid+=("$(readlink -f "$f")") ;;
+        proxyjump|proxycommand)
+          [[ "$v" == none ]] || warn "--ssh-hosts: $h uses $k, which does not exist in the sandbox — ignored" ;;
+      esac
+    done <<< "$resolved"
+    [[ -n "$hn" ]] || die "--ssh-hosts: could not resolve a hostname for $h"
+    kh="$hn"; [[ "$hp" == 22 || -z "$hp" ]] || kh="[$hn]:$hp"
+    ssh-keygen -F "$kh" -f "$HOME/.ssh/known_hosts" >/dev/null 2>&1 || \
+      warn "--ssh-hosts: $h ($kh) is not in ~/.ssh/known_hosts — connect once on the host first"
+    {
+      printf 'Host %s\n  HostName %s\n' "$h" "$hn"
+      [[ -z "$hu" ]] || printf '  User %s\n' "$hu"
+      [[ -z "$hp" ]] || printf '  Port %s\n' "$hp"
+      printf '  StrictHostKeyChecking yes\n'
+      [[ ${#hid[@]} -eq 0 ]] || printf '  IdentitiesOnly yes\n'
+    } >> "$ssh_cfg"
+    for f in ${hid[@]+"${hid[@]}"}; do
+      if [[ -z "${key_index[$f]:-}" ]]; then
+        if [[ -z "$ssh_agent_pid" ]]; then
+          agent_out="$(ssh-agent -s -a "$ssh_sock")" || die "--ssh-hosts: could not start ssh-agent"
+          ssh_agent_pid="$(sed -n 's/^SSH_AGENT_PID=\([0-9][0-9]*\);.*/\1/p' <<< "$agent_out")"
+        fi
+        SSH_AUTH_SOCK="$ssh_sock" ssh-add -L > "$ssh_dir/before" 2>/dev/null || true
+        SSH_AUTH_SOCK="$ssh_sock" ssh-add "$f" || die "--ssh-hosts: could not load identity $f for $h"
+        pub="$(SSH_AUTH_SOCK="$ssh_sock" ssh-add -L | grep -vxFf "$ssh_dir/before" | head -n1)"
+        [[ -n "$pub" ]] || die "--ssh-hosts: $f was loaded but its public key is not in the agent"
+        key_index[$f]=$(( ${#key_index[@]} + 1 ))
+        ssh_id_paths+=("$f")
+        printf '%s\n' "$pub" > "$ssh_dir/ids/${key_index[$f]}.pub"
+      fi
+      printf '  IdentityFile %s/.ssh/ids/%s.pub\n' "$CONTAINER_HOME" "${key_index[$f]}" >> "$ssh_cfg"
+    done
+    if [[ ${#hid[@]} -gt 0 ]]; then ssh_id_hosts+=("$h"); else ssh_plain_hosts+=("$h"); fi
+    unset hid
+  done
+  mount_flags+=(-v "$ssh_cfg:$CONTAINER_HOME/.ssh/config:ro")
+  mount_flags+=(-v "$ssh_dir/ids:$CONTAINER_HOME/.ssh/ids:ro")
+  if [[ -n "$ssh_agent_pid" ]]; then
+    mount_flags+=(-v "$ssh_sock:/ssh-agent")
+    auto_env+=(-e SSH_AUTH_SOCK=/ssh-agent)
+    info "--ssh-hosts: dedicated agent holds ${#key_index[@]} key(s) for ${ssh_id_hosts[*]}; key files are not mounted"
+  fi
+fi
+
 # buildah and podman run rootless: each starts by entering a user namespace
 # (newuidmap, the image's /etc/subuid range) and then mounts image layers
 # inside it. Docker's defaults refuse both steps, so --containers turns three of
@@ -800,14 +1047,23 @@ security_flags+=(--pids-limit 4096)
 declare -a sandbox_tags=()
 if [[ $agent_forwarded -eq 1 ]]; then
   sandbox_tags+=(git)
-elif [[ -n "$netrc_path" ]]; then
-  sandbox_tags+=(git-ro)
 else
-  sandbox_tags+=(no-git)
+  [[ -z "$netrc_path" ]] || sandbox_tags+=(git-ro)
+  # Tags are whitespace-separated for the statusline, so keep paths to one word.
+  if [[ ${#ssh_hosts[@]} -gt 0 ]]; then
+    sandbox_tags+=("ssh($(IFS=,; printf '%s' "${!seen_host[*]}"))")
+  fi
+  if [[ ${#ssh_id_paths[@]} -gt 0 ]]; then
+    ids="$(IFS=,; printf '%s' "${ssh_id_paths[*]/#$HOME/\~}")"
+    sandbox_tags+=("identities(${ids//[[:space:]]/_})")
+  fi
+  [[ -n "$netrc_path" || ${#ssh_id_hosts[@]} -gt 0 ]] || sandbox_tags+=(no-git)
 fi
 [[ $containers -eq 0 ]] || sandbox_tags+=(containers)
 [[ $yolo -eq 0 ]]       || sandbox_tags+=(yolo)
-[[ "$NET" == bridge ]]  || sandbox_tags+=("net:$NET")
+if [[ $bridge_attached -eq 1 ]]; then sandbox_tags+=("bridge:$BRIDGE")
+elif [[ "$NET" != bridge ]]; then sandbox_tags+=("net:$NET"); fi
+[[ -z "$exit_ip" ]]     || sandbox_tags+=(exit-ip:ok)
 auto_env+=(-e "CLAUDE_SANDBOX_FLAGS=${sandbox_tags[*]}")
 
 for v in TERM COLORTERM TZ; do
@@ -835,7 +1091,7 @@ declare -a tty_flags=(-i)
 # auto_env comes before env_flags: docker keeps the LAST occurrence of a
 # duplicate key, so this is what makes an explicit -e override the launcher's
 # own value rather than the other way round.
-exec docker run --rm --init \
+declare -a run_cmd=(docker run --rm --init \
   "${tty_flags[@]}" \
   --user "$HOST_UID:$HOST_GID" \
   --hostname claude-sandbox \
@@ -849,4 +1105,12 @@ exec docker run --rm --init \
   ${env_flags[@]+"${env_flags[@]}"} \
   ${docker_extra[@]+"${docker_extra[@]}"} \
   "$IMAGE" \
-  "${cmd[@]}"
+  "${cmd[@]}")
+
+if [[ -z "$ssh_dir" ]]; then
+  exec "${run_cmd[@]}"
+fi
+# --ssh-hosts: stay alive to take the dedicated agent down with the container.
+rc=0
+"${run_cmd[@]}" || rc=$?
+exit "$rc"

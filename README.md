@@ -60,10 +60,14 @@ flag works. Use `--` to stop launcher parsing explicitly.
 | `-w, --workdir NAME` | Name for the `$PWD` mount (default: basename of `$PWD`). |
 | `--git` | Forward `$SSH_AUTH_SOCK`, letting the sandbox reach git remotes, plus the `--git-ro` netrc if one exists. Off by default — see [No remote writes by default](#no-remote-writes-by-default). |
 | `--git-ro[=FILE]` | Forward a netrc holding a token you scoped to reads on the forge instead: fetch, `go mod download` and `uv sync` work, push is refused. See [Reads without writes](#reads-without-writes). |
+| `--ssh-hosts H[,H...]` | Make ssh hosts usable in the sandbox. Each is resolved with `ssh -G` on the host (HostName, User, Port) into a generated minimal ssh config. Identity files that exist are loaded into a dedicated `ssh-agent` holding only those keys and its socket is forwarded; the key files are never mounted. Shown in the status line as `ssh(hosts)` and, when keys were loaded, `identities(paths)`. Repeatable; not combinable with `--git`. |
 | `--yolo` | Add `--dangerously-skip-permissions`. |
 | `--shell` | Start `bash -l` instead of `claude`. |
 | `-e, --env VAR[=VALUE]` | Pass an environment variable through. Repeatable. |
-| `--net MODE` | Docker network mode (default `bridge`; `none` for an offline container). |
+| `--net MODE` | Docker network mode (`none` for an offline container). Replaces the host bridge below. |
+| `--bridge NAME` | Host bridge interface to attach to (default `br-sandbox`, `CLAUDE_SANDBOX_BRIDGE`). The launcher creates a non-masquerading docker network on it if missing; the bridge is expected to route to an egress interface itself. On by default. |
+| `--no-bridge` | Use docker's own default bridge network instead. |
+| `--no-ip-check` | Skip the exit-IP check. By default the launcher asks `ip-api.com` from a throwaway container on the sandbox network and refuses to start unless the exit IP is in the allowlist (`CLAUDE_SANDBOX_ALLOWED_IPS`, comma separated, or `~/.config/claude-sandbox/allowed-ips`, one IP or IPv4 CIDR per line; fails closed if empty). Skipped under `--net none`. |
 | `--image TAG` | Image to use (default `claude-sandbox:latest`). |
 | `--build` | (Re)build the image first — this is how you update Claude Code. |
 | `--no-run` | With `--build`: build only. |
@@ -84,7 +88,8 @@ Repo instances:
 
 Also read from the environment: `CLAUDE_SANDBOX_IMAGE`, `CLAUDE_SANDBOX_NET`,
 `CLAUDE_SANDBOX_CONFIG_DIR`, `CLAUDE_SANDBOX_CONFIG_JSON`, `CLAUDE_SANDBOX_INSTANCE_ROOT`,
-`CLAUDE_SANDBOX_NETRC`.
+`CLAUDE_SANDBOX_NETRC`, `CLAUDE_SANDBOX_BRIDGE`, `CLAUDE_SANDBOX_BRIDGE_SUBNET`,
+`CLAUDE_SANDBOX_ALLOWED_IPS`, `CLAUDE_SANDBOX_ALLOWED_IPS_FILE`.
 
 ### Mounting extra directories
 
@@ -332,6 +337,7 @@ unit — `claude-sandbox --build` pulls the current release.
   that do not exist in the container (which is also why instances are cloned on the host). For a
   host you have never connected to, pass
   `-e GIT_SSH_COMMAND='ssh -o StrictHostKeyChecking=accept-new'`.
+  `--ssh-hosts` adds a generated config for the listed hosts only (see the options table).
 - `/etc/localtime` is mounted read-only so timestamps match the host.
 - `TERM`, `COLORTERM`, and `TZ` are passed through.
 - **Git identity** is resolved on the host for the current directory and forwarded as
