@@ -67,7 +67,7 @@ flag works. Use `--` to stop launcher parsing explicitly.
 | `--net MODE` | Docker network mode (`none` for an offline container). Replaces the host bridge below. |
 | `--bridge NAME` | Host bridge interface to attach to (default `br-sandbox`, `CLAUDE_SANDBOX_BRIDGE`). The launcher creates a non-masquerading docker network on it if missing; the bridge is expected to route to an egress interface itself. On by default. |
 | `--no-bridge` | Use docker's own default bridge network instead. |
-| `--no-ip-check` | Skip the exit-IP check. By default the launcher asks `ip-api.com` from a throwaway container on the sandbox network and refuses to start unless the exit IP is in the allowlist (`CLAUDE_SANDBOX_ALLOWED_IPS`, comma separated, or `~/.config/claude-sandbox/allowed-ips`, one IP or IPv4 CIDR per line; fails closed if empty). Skipped under `--net none`. |
+| `--no-ip-check` | Skip the exit-IP check. By default the launcher asks `ip-api.com` from a throwaway container on the sandbox network and refuses to start unless the exit IP is in the allowlist and geolocates to the city listed for it (`CLAUDE_SANDBOX_ALLOWED_IPS`, comma separated `ip=city`, or `~/.config/claude-sandbox/allowed-ips`, one `ip=city` per line, IP or IPv4 CIDR; fails closed if empty). A mismatch prints the actual city. On success `TZ` is set to the exit city's timezone; a missing or unknown zone also refuses to start. Skipped under `--net none`. |
 | `--image TAG` | Image to use (default `claude-sandbox:latest`). |
 | `--build` | (Re)build the image first — this is how you update Claude Code. |
 | `--no-run` | With `--build`: build only. |
@@ -339,7 +339,7 @@ unit — `claude-sandbox --build` pulls the current release.
   `-e GIT_SSH_COMMAND='ssh -o StrictHostKeyChecking=accept-new'`.
   `--ssh-hosts` adds a generated config for the listed hosts only (see the options table).
 - `/etc/localtime` is mounted read-only so timestamps match the host.
-- `TERM`, `COLORTERM`, and `TZ` are passed through.
+- `TERM` and `COLORTERM` are passed through. `TZ` is set from the exit city when the IP check runs, else passed through.
 - **Git identity** is resolved on the host for the current directory and forwarded as
   `GIT_AUTHOR_*` / `GIT_COMMITTER_*`. This matters if your identity comes from an
   `includeIf "gitdir:~/..."` block: that condition can never match inside the container, where repos

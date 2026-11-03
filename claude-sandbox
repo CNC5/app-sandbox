@@ -51,6 +51,8 @@ containers=0      # --containers: let buildah/podman build and run images
 use_bridge=1      # attach to the host bridge; --no-bridge or --net turns it off
 ip_check=1        # refuse to start unless the exit IP is on the allowlist
 exit_ip=""
+exit_city=""
+exit_tz=""         # timezone of the exit city, becomes TZ in the sandbox
 workdir_name=""
 
 repo_url=""
@@ -272,41 +274,70 @@ ip_matches() {
   (( (ipn & mask) == (netn & mask) ))
 }
 
-# Fill the allowlist from the environment, else the file. Fails closed: an
-# enabled check with nothing to compare against refuses to start.
-declare -a allowed_ips=()
+# Fill the allowlist (entry=city, the entry an address or IPv4 CIDR) from the
+# environment, else the file. Fails closed: an enabled check with nothing to
+# compare against refuses to start.
+declare -a allowed_ips=() allowed_cities=()
+add_allowed() {
+  local ent="$1" k v
+  [[ "$ent" == *=* ]] || die "allowed IPs: '$ent' is not in ip=city form"
+  k="${ent%%=*}"; v="${ent#*=}"
+  k="${k//[[:space:]]/}"
+  v="${v#"${v%%[![:space:]]*}"}"; v="${v%"${v##*[![:space:]]}"}"
+  [[ -n "$k" && -n "$v" ]] || die "allowed IPs: '$ent' is not in ip=city form"
+  allowed_ips+=("$k"); allowed_cities+=("$v")
+}
 load_allowed_ips() {
   local line f="${ALLOWED_IPS_FILE/#\~/$HOME}" list e
   if [[ -n "$ALLOWED_IPS" ]]; then
     IFS=, read -ra list <<< "$ALLOWED_IPS"
-    for e in "${list[@]}"; do e="${e//[[:space:]]/}"; [[ -z "$e" ]] || allowed_ips+=("$e"); done
+    for e in "${list[@]}"; do [[ -z "${e//[[:space:]]/}" ]] || add_allowed "$e"; done
   elif [[ -f "$f" ]]; then
     while IFS= read -r line || [[ -n "$line" ]]; do
-      line="${line%%#*}"; line="${line//[[:space:]]/}"
-      [[ -z "$line" ]] || allowed_ips+=("$line")
+      line="${line%%#*}"
+      [[ -z "${line//[[:space:]]/}" ]] || add_allowed "$line"
     done < "$f"
   fi
-  [[ ${#allowed_ips[@]} -gt 0 ]] || die "exit-IP check is on but no allowed IPs are configured. Set \$CLAUDE_SANDBOX_ALLOWED_IPS or list one IP/CIDR per line in $f (or pass --no-ip-check)."
+  [[ ${#allowed_ips[@]} -gt 0 ]] || die "exit-IP check is on but no allowed IPs are configured. Set \$CLAUDE_SANDBOX_ALLOWED_IPS or list one ip=city (IP or IPv4 CIDR) per line in $f (or pass --no-ip-check)."
 }
 
-# Ask ip-api.com what address the sandbox network exits from. It runs in a
-# throwaway container on the network the sandbox will use, so it sees the real
-# path (bridge, egress interface, any VPN on it) and not the host's. The free
-# endpoint is HTTP only. Every failure is a refusal.
+# Ask ip-api.com what address the sandbox network exits from, and where it
+# geolocates it. It runs in a throwaway container on the network the sandbox
+# will use, so it sees the real path (bridge, egress interface, any VPN on it)
+# and not the host's. The free endpoint is HTTP only. Every failure is a
+# refusal; so is a city that differs from the one the allowlist expects for
+# that IP. On success the timezone of that city becomes the sandbox's TZ; a
+# missing or unknown zone is a refusal too.
 check_exit_ip() {
-  local body ip e
+  local body ip city tz i
   load_allowed_ips
   body="$(docker run --rm --network "$NET" --cap-drop ALL --security-opt no-new-privileges \
             --user "$HOST_UID:$HOST_GID" "$IMAGE" \
-            curl -fsS --max-time 10 'http://ip-api.com/json?fields=status,message,query' 2>&1)" \
+            curl -fsS --max-time 10 'http://ip-api.com/json?fields=status,message,query,city,timezone' 2>&1)" \
     || die "exit-IP check: could not reach ip-api.com from network '$NET': $body"
   [[ "$body" =~ \"status\":\"success\" ]] || die "exit-IP check: ip-api.com did not report success: $body"
   [[ "$body" =~ \"query\":\"([^\"]+)\" ]] || die "exit-IP check: no address in ip-api.com reply: $body"
   ip="${BASH_REMATCH[1]}"
-  for e in "${allowed_ips[@]}"; do
-    if ip_matches "$ip" "$e"; then exit_ip="$ip"; info "exit IP $ip is allowed ($e)"; return 0; fi
+  city=""; [[ "$body" =~ \"city\":\"([^\"]*)\" ]] && city="${BASH_REMATCH[1]}"
+  tz="";   [[ "$body" =~ \"timezone\":\"([^\"]*)\" ]] && tz="${BASH_REMATCH[1]}"
+  for i in "${!allowed_ips[@]}"; do
+    ip_matches "$ip" "${allowed_ips[$i]}" || continue
+    if [[ "${city,,}" != "${allowed_cities[$i],,}" ]]; then
+      die "exit IP $ip geolocates to '${city:-unknown}', expected '${allowed_cities[$i]}' — refusing to start."
+    fi
+    exit_ip="$ip"; exit_city="$city"
+    # The zone comes from the same reply that just matched the city, and must
+    # be a real zone in the image's tzdata. Anything else is a refusal.
+    [[ "$tz" =~ ^[A-Za-z0-9_+-]+(/[A-Za-z0-9_+-]+)+$ ]] \
+      || die "exit-IP check: no usable timezone for '$city' (got '${tz:-none}') — refusing to start."
+    docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges \
+        --user "$HOST_UID:$HOST_GID" "$IMAGE" test -f "/usr/share/zoneinfo/$tz" \
+      || die "exit-IP check: timezone '$tz' for '$city' is not in the image's tzdata — refusing to start."
+    exit_tz="$tz"
+    info "exit IP $ip is allowed (${allowed_ips[$i]}), city $city, timezone $exit_tz"
+    return 0
   done
-  die "exit IP $ip is not in the allowed list — refusing to start. Check where network '$NET' routes, or the allowlist."
+  die "exit IP $ip (${city:-unknown city}) is not in the allowed list — refusing to start. Check where network '$NET' routes, or the allowlist."
 }
 
 # Attach to an existing host bridge through a docker network that does not
@@ -382,8 +413,10 @@ Sandbox options:
       --no-ip-check       Skip the exit-IP check. By default the sandbox asks
                           ip-api.com, from inside the sandbox network, what its
                           exit IP is and refuses to start unless it is in the
-                          allowlist (\$CLAUDE_SANDBOX_ALLOWED_IPS, comma
-                          separated, or the file below; IPs and IPv4 CIDRs).
+                          allowlist of ip=city entries
+                          (\$CLAUDE_SANDBOX_ALLOWED_IPS, comma separated, or
+                          the file below; IPs and IPv4 CIDRs) and that the
+                          geolocated city matches. TZ is set from that city.
       --image TAG         Image to use (default: $IMAGE).
       --build             (Re)build the image before running. Use this to
                           update Claude Code — the image is the update unit.
@@ -422,7 +455,7 @@ Environment:
   CLAUDE_SANDBOX_IMAGE, CLAUDE_SANDBOX_NET,
   CLAUDE_SANDBOX_BRIDGE (default: $BRIDGE)
   CLAUDE_SANDBOX_BRIDGE_SUBNET (optional; used when creating the docker network)
-  CLAUDE_SANDBOX_ALLOWED_IPS (comma separated; overrides the file)
+  CLAUDE_SANDBOX_ALLOWED_IPS (comma separated ip=city; overrides the file)
   CLAUDE_SANDBOX_ALLOWED_IPS_FILE (default: $ALLOWED_IPS_FILE)
   CLAUDE_SANDBOX_CONFIG_DIR (default: $CONFIG_DIR)
   CLAUDE_SANDBOX_CONFIG_JSON (default: $CONFIG_JSON)
@@ -1063,12 +1096,15 @@ fi
 [[ $yolo -eq 0 ]]       || sandbox_tags+=(yolo)
 if [[ $bridge_attached -eq 1 ]]; then sandbox_tags+=("bridge:$BRIDGE")
 elif [[ "$NET" != bridge ]]; then sandbox_tags+=("net:$NET"); fi
-[[ -z "$exit_ip" ]]     || sandbox_tags+=(exit-ip:ok)
+[[ -z "$exit_ip" ]]     || sandbox_tags+=(exit-ip:ok "city:${exit_city//[[:space:]]/_}" "tz:$exit_tz")
 auto_env+=(-e "CLAUDE_SANDBOX_FLAGS=${sandbox_tags[*]}")
 
-for v in TERM COLORTERM TZ; do
+for v in TERM COLORTERM; do
   [[ -n "${!v:-}" ]] && auto_env+=(-e "$v=${!v}")
 done
+# The exit city's timezone wins over the host's TZ.
+if [[ -n "$exit_tz" ]]; then auto_env+=(-e "TZ=$exit_tz")
+elif [[ -n "${TZ:-}" ]]; then auto_env+=(-e "TZ=$TZ"); fi
 
 # --- command ---------------------------------------------------------------
 declare -a cmd=()

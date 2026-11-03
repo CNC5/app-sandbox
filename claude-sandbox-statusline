@@ -22,6 +22,7 @@ for tag in ${CLAUDE_SANDBOX_FLAGS:-}; do
     containers) color='33' ;;     # seccomp and AppArmor lifted
     *)          color='2' ;;
   esac
+  case "$tag" in city:*) tag="$(printf '%s' "$tag" | tr _ ' ')" ;; esac
   out="$out $(printf '\033[%sm%s\033[0m' "$color" "$tag")"
 done
 printf '\033[2msandbox\033[0m%s' "$out"
