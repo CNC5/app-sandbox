@@ -65,7 +65,7 @@ flag works. Use `--` to stop launcher parsing explicitly.
 | `--shell` | Start `bash -l` instead of `claude`. |
 | `-e, --env VAR[=VALUE]` | Pass an environment variable through. Repeatable. |
 | `--net MODE` | Docker network mode (`none` for an offline container). Replaces the host bridge below. |
-| `--bridge NAME` | Host bridge interface to attach to (default `br-sandbox`, `CLAUDE_SANDBOX_BRIDGE`). The launcher creates a non-masquerading docker network on it if missing; the bridge is expected to route to an egress interface itself. On by default. |
+| `--bridge NAME` | Host bridge interface to attach to (default `br-sandbox`, `CLAUDE_SANDBOX_BRIDGE`). The launcher creates a non-masquerading docker network on it if missing, adopting the bridge's own IPv4 subnet (if it has several addresses, `CLAUDE_SANDBOX_BRIDGE_IP_RANGE` or the override picks one; override: `CLAUDE_SANDBOX_BRIDGE_SUBNET`) with the bridge address as gateway, sets `gateway_mode_ipv4=routed` (`CLAUDE_SANDBOX_BRIDGE_GATEWAY_MODE`; without it docker drops replies routed in from the egress), and refuses an existing network whose subnet or mode differs; the bridge is expected to route to an egress interface itself. On by default. |
 | `--no-bridge` | Use docker's own default bridge network instead. |
 | `--no-ip-check` | Skip the exit-IP check. By default the launcher asks `ip-api.com` from a throwaway container on the sandbox network and refuses to start unless the exit IP is in the allowlist and geolocates to the city listed for it (`CLAUDE_SANDBOX_ALLOWED_IPS`, comma separated `ip=city`, or `~/.config/claude-sandbox/allowed-ips`, one `ip=city` per line, IP or IPv4 CIDR; fails closed if empty). A mismatch prints the actual city. On success `TZ` is set to the exit city's timezone; a missing or unknown zone also refuses to start. Skipped under `--net none`. |
 | `--image TAG` | Image to use (default `claude-sandbox:latest`). |
@@ -89,7 +89,7 @@ Repo instances:
 Also read from the environment: `CLAUDE_SANDBOX_IMAGE`, `CLAUDE_SANDBOX_NET`,
 `CLAUDE_SANDBOX_CONFIG_DIR`, `CLAUDE_SANDBOX_CONFIG_JSON`, `CLAUDE_SANDBOX_INSTANCE_ROOT`,
 `CLAUDE_SANDBOX_NETRC`, `CLAUDE_SANDBOX_BRIDGE`, `CLAUDE_SANDBOX_BRIDGE_SUBNET`,
-`CLAUDE_SANDBOX_ALLOWED_IPS`, `CLAUDE_SANDBOX_ALLOWED_IPS_FILE`.
+`CLAUDE_SANDBOX_BRIDGE_IP_RANGE`, `CLAUDE_SANDBOX_BRIDGE_GATEWAY_MODE`, `CLAUDE_SANDBOX_ALLOWED_IPS`, `CLAUDE_SANDBOX_ALLOWED_IPS_FILE`.
 
 ### Mounting extra directories
 

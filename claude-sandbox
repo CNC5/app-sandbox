@@ -25,6 +25,11 @@ IMAGE="${CLAUDE_SANDBOX_IMAGE:-claude-sandbox:latest}"
 NET="${CLAUDE_SANDBOX_NET:-}"
 BRIDGE="${CLAUDE_SANDBOX_BRIDGE:-br-sandbox}"
 BRIDGE_SUBNET="${CLAUDE_SANDBOX_BRIDGE_SUBNET:-}"
+BRIDGE_IP_RANGE="${CLAUDE_SANDBOX_BRIDGE_IP_RANGE:-}"
+# Docker (27+) drops packets addressed to a container unless they arrive on its own
+# bridge, which kills replies routed in from the bridge's egress. "routed" turns
+# that off; "" leaves docker's default.
+BRIDGE_GATEWAY_MODE="${CLAUDE_SANDBOX_BRIDGE_GATEWAY_MODE-routed}"
 ALLOWED_IPS="${CLAUDE_SANDBOX_ALLOWED_IPS:-}"
 ALLOWED_IPS_FILE="${CLAUDE_SANDBOX_ALLOWED_IPS_FILE:-${XDG_CONFIG_HOME:-$HOME/.config}/claude-sandbox/allowed-ips}"
 STATE_ROOT="${XDG_DATA_HOME:-$HOME/.local/share}/claude-sandbox"
@@ -340,23 +345,84 @@ check_exit_ip() {
   die "exit IP $ip (${city:-unknown city}) is not in the allowed list — refusing to start. Check where network '$NET' routes, or the allowlist."
 }
 
+ip4_int() {
+  local IFS=. a b c d
+  read -r a b c d <<<"$1"
+  echo $(( (a << 24) | (b << 16) | (c << 8) | d ))
+}
+int_ip4() { printf '%d.%d.%d.%d' $(( $1 >> 24 )) $(( ($1 >> 16) & 255 )) $(( ($1 >> 8) & 255 )) $(( $1 & 255 )); }
+
+# Print "<network>/<prefix> <address>" for every global IPv4 address on $BRIDGE.
+# The network address is computed here because docker wants a proper CIDR, not
+# an interface address with host bits set.
+bridge_ipv4() {
+  local cidr ip prefix mask n
+  while read -r cidr; do
+    [[ "$cidr" =~ ^([0-9.]+)/([0-9]+)$ ]] || continue
+    ip="${BASH_REMATCH[1]}" prefix="${BASH_REMATCH[2]}"
+    (( prefix >= 1 && prefix <= 30 )) || continue
+    mask=$(( (0xFFFFFFFF << (32 - prefix)) & 0xFFFFFFFF ))
+    n=$(( $(ip4_int "$ip") & mask ))
+    echo "$(int_ip4 "$n")/$prefix $ip"
+  done < <(ip -4 -o addr show dev "$BRIDGE" scope global 2>/dev/null | awk '{print $4}')
+}
+
+# True if address $1 lies inside CIDR $2.
+ip4_in() {
+  local prefix=${2#*/} mask
+  mask=$(( (0xFFFFFFFF << (32 - prefix)) & 0xFFFFFFFF ))
+  (( ($(ip4_int "$1") & mask) == ($(ip4_int "${2%/*}") & mask) ))
+}
+
 # Attach to an existing host bridge through a docker network that does not
-# masquerade: the bridge owns routing to its egress interface.
+# masquerade: the bridge owns routing to its egress interface. The network
+# adopts the bridge's own IPv4 subnet and address (as gateway), so whatever
+# polices the bridge by source address (e.g. kudzu's seal) sees addresses it
+# expects. CLAUDE_SANDBOX_BRIDGE_SUBNET overrides the subnet.
 ensure_bridge_net() {
-  local have
+  local have want="" gw=""
   [[ "$BRIDGE" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,14}$ ]] || die "not a usable bridge interface name: $BRIDGE"
   [[ -d "/sys/class/net/$BRIDGE/bridge" ]] || \
     die "no bridge interface '$BRIDGE' on this host. Create it (with an egress interface), pick another with --bridge, or use --no-bridge / --net."
+  local -a addrs=()
+  mapfile -t addrs < <(bridge_ipv4)
+  local line pick=""
+  if [[ -n "$BRIDGE_SUBNET" ]]; then
+    want="$BRIDGE_SUBNET"
+    for line in ${addrs[@]+"${addrs[@]}"}; do ip4_in "${line##* }" "$want" && gw="${line##* }"; done
+  elif [[ ${#addrs[@]} -eq 1 ]]; then
+    pick="${addrs[0]}"
+  elif [[ ${#addrs[@]} -gt 1 ]]; then
+    # Several addresses: only the IP range, if given, says which one is meant.
+    if [[ -n "$BRIDGE_IP_RANGE" ]]; then
+      for line in "${addrs[@]}"; do ip4_in "${BRIDGE_IP_RANGE%/*}" "${line%% *}" && pick="$line"; done
+    fi
+    [[ -n "$pick" ]] || die "bridge '$BRIDGE' has several IPv4 addresses (${addrs[*]}); say which subnet to use with CLAUDE_SANDBOX_BRIDGE_SUBNET, or remove a stale address (ip addr del ... dev $BRIDGE)."
+  fi
+  if [[ -n "$pick" ]]; then want="${pick%% *}"; gw="${pick##* }"; fi
   if have="$(docker network inspect -f '{{index .Options "com.docker.network.bridge.name"}}' "$NET" 2>/dev/null)"; then
     [[ "$have" == "$BRIDGE" ]] || die "docker network '$NET' exists but is bound to '${have:-a default docker bridge}', not '$BRIDGE'"
+    if [[ -n "$BRIDGE_GATEWAY_MODE" ]]; then
+      have="$(docker network inspect -f '{{index .Options "com.docker.network.bridge.gateway_mode_ipv4"}}' "$NET" 2>/dev/null)"
+      [[ "$have" == "$BRIDGE_GATEWAY_MODE" ]] || \
+        die "docker network '$NET' has gateway_mode_ipv4='${have:-unset}', not '$BRIDGE_GATEWAY_MODE'. Docker would drop replies routed in from the bridge's egress. Recreate it with: docker network rm $NET"
+    fi
+    if [[ -n "$want" ]]; then
+      have="$(docker network inspect -f '{{range .IPAM.Config}}{{.Subnet}} {{end}}' "$NET" 2>/dev/null)"
+      [[ " $have" == *" $want "* ]] || \
+        die "docker network '$NET' uses subnet ${have:-?}, but bridge '$BRIDGE' is ${want}. Containers would get addresses the bridge does not expect (and a source-pinning firewall would drop them). Fix it with: docker network rm $NET"
+    fi
     return 0
   fi
   local -a sub=()
-  [[ -z "$BRIDGE_SUBNET" ]] || sub=(--subnet "$BRIDGE_SUBNET")
-  info "creating docker network $NET on bridge $BRIDGE"
+  [[ -z "$want" ]] || sub=(--subnet "$want")
+  [[ -z "$gw" ]] || sub+=(--gateway "$gw")
+  [[ -z "$BRIDGE_IP_RANGE" ]] || sub+=(--ip-range "$BRIDGE_IP_RANGE")
+  info "creating docker network $NET on bridge $BRIDGE${want:+ (subnet $want${gw:+, gateway $gw})}"
   docker network create -d bridge \
     -o "com.docker.network.bridge.name=$BRIDGE" \
     -o com.docker.network.bridge.enable_ip_masquerade=false \
+    ${BRIDGE_GATEWAY_MODE:+-o "com.docker.network.bridge.gateway_mode_ipv4=$BRIDGE_GATEWAY_MODE"} \
     ${sub[@]+"${sub[@]}"} "$NET" >/dev/null \
     || die "could not create docker network $NET on $BRIDGE"
 }
@@ -454,7 +520,9 @@ Use -- to stop sandbox option parsing and forward the rest untouched.
 Environment:
   CLAUDE_SANDBOX_IMAGE, CLAUDE_SANDBOX_NET,
   CLAUDE_SANDBOX_BRIDGE (default: $BRIDGE)
-  CLAUDE_SANDBOX_BRIDGE_SUBNET (optional; used when creating the docker network)
+  CLAUDE_SANDBOX_BRIDGE_SUBNET (optional; default: the bridge's own IPv4 subnet)
+  CLAUDE_SANDBOX_BRIDGE_GATEWAY_MODE (default routed; empty = docker's default, which drops routed-in replies)
+  CLAUDE_SANDBOX_BRIDGE_IP_RANGE (optional; sub-range docker assigns from, to stay clear of a DHCP pool)
   CLAUDE_SANDBOX_ALLOWED_IPS (comma separated ip=city; overrides the file)
   CLAUDE_SANDBOX_ALLOWED_IPS_FILE (default: $ALLOWED_IPS_FILE)
   CLAUDE_SANDBOX_CONFIG_DIR (default: $CONFIG_DIR)
