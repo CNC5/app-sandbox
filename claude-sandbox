@@ -1,4 +1,0 @@
-#!/usr/bin/env bash
-# claude-sandbox — `sandbox claude`, kept so existing symlinks and habits work.
-here="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
-SANDBOX_PROG=claude-sandbox exec "$here/sandbox" claude "$@"

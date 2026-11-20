@@ -5,48 +5,49 @@ Run Claude Code inside a throwaway Docker container, without it feeling like one
 - The current directory is mounted at `/projects/<name>` and becomes the working directory.
 - The container runs as **your** uid:gid, so files Claude writes stay owned by you — no root-squashed
   permissions to clean up afterwards.
-- Containers are `--rm` and store nothing. All state lives in a Claude Code config of the sandbox's
-  own, `~/.local/share/claude-sandbox/claude{,.json}`, which is bind-mounted in — so
-  `claude-sandbox --resume` works across containers, and you log in once rather than every run.
+- Containers are `--rm` and store nothing. All state lives in a [profile](#profiles): a Claude Code
+  config of the sandbox's own, `~/.local/share/claude-sandbox/profiles/claude-code/default/`, which
+  is bind-mounted in — so `sandbox claude-code --resume` works across containers, and you log in
+  once rather than every run.
   The host's `~/.claude` is never mounted (see [Caveats](#caveats)).
 - **No git credential is forwarded**, so the sandbox cannot push. Review the diff on the host and
   push from there, or pass `--git` to hand it the ssh agent.
 - Extra directories can be mounted alongside the project with `-m`.
 - Or skip the checkout entirely: give it a **git URL** and it clones the repo into a persistent
-  *instance* and works there — `claude-sandbox git@github.com:me/app.git`.
+  *instance* and works there — `sandbox claude-code git@github.com:me/app.git`.
 
 ## Install
 
 ```sh
 git clone <this repo> ~/Documents/code/claude-sandbox   # or just have the directory
-ln -s ~/Documents/code/claude-sandbox/claude-sandbox ~/.local/bin/claude-sandbox
+ln -s ~/Documents/code/claude-sandbox/sandbox ~/.local/bin/sandbox
 ```
 
 The first run builds the image automatically (a few minutes — it downloads ~600MB of toolchains).
 You can also build it explicitly:
 
 ```sh
-claude-sandbox --build --no-run
+sandbox claude-code --build --no-run
 ```
 
 ## Usage
 
 ```sh
 cd ~/some/project
-claude-sandbox                      # interactive Claude Code, project mounted at /projects/project
-claude-sandbox --resume             # pick up a session from an earlier container
-claude-sandbox -c                   # continue the most recent one
-claude-sandbox -p 'explain this repo'
-claude-sandbox --yolo               # adds --dangerously-skip-permissions
-claude-sandbox --shell              # interactive bash instead, same mounts
+sandbox claude-code                      # interactive Claude Code, project mounted at /projects/project
+sandbox claude-code --resume             # pick up a session from an earlier container
+sandbox claude-code -c                   # continue the most recent one
+sandbox claude-code -p 'explain this repo'
+sandbox claude-code --yolo               # adds --dangerously-skip-permissions
+sandbox claude-code --shell              # interactive bash instead, same mounts
 ```
 
 Or point it at a repo you have not checked out:
 
 ```sh
-claude-sandbox git@github.com:me/app.git     # clone -> /projects/app, Claude starts there
-claude-sandbox app                           # re-enter that clone later
-claude-sandbox --pull app --resume           # fast-forward it, then resume the session
+sandbox claude-code git@github.com:me/app.git     # clone -> /projects/app, Claude starts there
+sandbox claude-code app                           # re-enter that clone later
+sandbox claude-code --pull app --resume           # fast-forward it, then resume the session
 ```
 
 Anything the launcher does not recognise is forwarded verbatim to `claude`, so every Claude Code
@@ -58,6 +59,9 @@ flag works. Use `--` to stop launcher parsing explicitly.
 |---|---|
 | `-m, --mount DIR[:NAME]` | Also mount `DIR` at `/projects/NAME` (default `NAME` = basename). Repeatable. Each extra mount is passed to Claude as `--add-dir`. |
 | `-w, --workdir NAME` | Name for the `$PWD` mount (default: basename of `$PWD`). |
+| `--profile NAME` | Use [profile](#profiles) `NAME` (default `default`): its own login, settings and history. Every app has this. |
+| `--rebind` | Accept the current exit city for a profile bound to another. |
+| `--list-profiles` | List profiles and their bound cities and exit. |
 | `--git` | Forward `$SSH_AUTH_SOCK`, letting the sandbox reach git remotes, plus the `--git-ro` netrc if one exists. Off by default — see [No remote writes by default](#no-remote-writes-by-default). |
 | `--git-ro[=FILE]` | Forward a netrc holding a token you scoped to reads on the forge instead: fetch, `go mod download` and `uv sync` work, push is refused. See [Reads without writes](#reads-without-writes). |
 | `--ssh-hosts H[,H...]` | Make ssh hosts usable in the sandbox. Each is resolved with `ssh -G` on the host (HostName, User, Port) into a generated minimal ssh config. Identity files that exist are loaded into a dedicated `ssh-agent` holding only those keys and its socket is forwarded; the key files are never mounted. Shown in the status line as `ssh(hosts)` and, when keys were loaded, `identities(paths)`. Repeatable; not combinable with `--git`. |
@@ -87,14 +91,14 @@ Repo instances:
 | `--force` | With `--rm-instance`: delete anyway. |
 
 Also read from the environment: `CLAUDE_SANDBOX_IMAGE`, `CLAUDE_SANDBOX_NET`,
-`CLAUDE_SANDBOX_CONFIG_DIR`, `CLAUDE_SANDBOX_CONFIG_JSON`, `CLAUDE_SANDBOX_INSTANCE_ROOT`,
+`CLAUDE_SANDBOX_PROFILE`, `CLAUDE_SANDBOX_INSTANCE_ROOT`,
 `CLAUDE_SANDBOX_NETRC`, `CLAUDE_SANDBOX_BRIDGE`, `CLAUDE_SANDBOX_BRIDGE_SUBNET`,
 `CLAUDE_SANDBOX_BRIDGE_IP_RANGE`, `CLAUDE_SANDBOX_BRIDGE_GATEWAY_MODE`, `CLAUDE_SANDBOX_ALLOWED_IPS`, `CLAUDE_SANDBOX_ALLOWED_IPS_FILE`.
 
 ### Mounting extra directories
 
 ```sh
-claude-sandbox -m ~/Documents/code/shared-lib -m ~/notes:docs
+sandbox claude-code -m ~/Documents/code/shared-lib -m ~/notes:docs
 ```
 
 gives you `/projects/shared-lib` and `/projects/docs` next to the project, both already added to
@@ -121,7 +125,7 @@ the launcher's own host git (`--pull`, `--list-instances`, `--rm-instance`) igno
 (`git remote add`, `git push -u`); do those on the host.
 
 ```sh
-claude-sandbox fix-42                       # works, commits, cannot push
+sandbox claude-code fix-42                       # works, commits, cannot push
 cd ~/.local/share/claude-sandbox/instances/fix-42
 git log -p origin/main..                    # read what it did
 git push
@@ -131,13 +135,13 @@ Instances make this the path of least resistance, because cloning and `--pull` a
 host with host git — the normal flow never wanted a credential inside the container.
 
 ```sh
-claude-sandbox --pull fix-42                # host git fetches; the sandbox just works on the tree
+sandbox claude-code --pull fix-42                # host git fetches; the sandbox just works on the tree
 ```
 
 `--git` forwards the agent again, for when you actually want Claude fetching and pushing:
 
 ```sh
-claude-sandbox --git                        # remotes reachable, pushes allowed
+sandbox claude-code --git                        # remotes reachable, pushes allowed
 ```
 
 It is all-or-nothing for the key it holds, and that is not an oversight: the agent signs the ssh
@@ -156,7 +160,7 @@ cat >> ~/.config/claude-sandbox/netrc <<'EOF'
 machine github.com login x-access-token password github_pat_...
 EOF
 
-claude-sandbox --git-ro                     # fetch and `go mod download` work, push 403s
+sandbox claude-code --git-ro                     # fetch and `go mod download` work, push 403s
 ```
 
 On GitHub that means a fine-grained PAT with **Contents: Read-only**, or a GitHub App installation
@@ -232,8 +236,8 @@ what Claude does to the tree you mounted — that is what the commit-then-review
 Pass a git URL instead of standing in a directory:
 
 ```sh
-claude-sandbox git@github.com:me/app.git            # -> /projects/app
-claude-sandbox git@github.com:me/app.git fix-42     # same repo, a second instance
+sandbox claude-code git@github.com:me/app.git            # -> /projects/app
+sandbox claude-code git@github.com:me/app.git fix-42     # same repo, a second instance
 ```
 
 The clone lands in `~/.local/share/claude-sandbox/instances/<id>`
@@ -245,17 +249,17 @@ The **instance id** is the handle. It is the directory name, the in-container pa
 Claude's session key, so re-entering picks up where you left off:
 
 ```sh
-claude-sandbox fix-42               # reattach; the tree is exactly as you left it
-claude-sandbox fix-42 --resume      # ...including the conversation
-claude-sandbox --pull fix-42        # fetch + fast-forward first
-claude-sandbox --list-instances
-claude-sandbox --rm-instance fix-42
+sandbox claude-code fix-42               # reattach; the tree is exactly as you left it
+sandbox claude-code fix-42 --resume      # ...including the conversation
+sandbox claude-code --pull fix-42        # fetch + fast-forward first
+sandbox claude-code --list-instances
+sandbox claude-code --rm-instance fix-42
 ```
 
 Re-entering never touches your working tree. `--pull` is the only thing that does, and it is timid
 on purpose: fast-forward or nothing. It refuses a dirty tree, a detached HEAD, an unfinished
 rebase or merge, and a branch that has diverged — for any of those, fix it yourself in
-`claude-sandbox --shell fix-42`.
+`sandbox claude-code --shell fix-42`.
 
 **Cloning happens on the host**, with host git. It has to: your `~/.ssh/config` host aliases,
 `known_hosts` and credential helpers live there and none of them exist inside the image. A useful
@@ -265,9 +269,9 @@ Positional arguments are only inspected *before* the first argument forwarded to
 gets eaten:
 
 ```sh
-claude-sandbox -p 'https://example.com/a/b is down'   # a prompt, not a clone
-claude-sandbox --model opus                           # 'opus' is never an instance id
-claude-sandbox 'explain this repo'                    # no such instance -> a prompt
+sandbox claude-code -p 'https://example.com/a/b is down'   # a prompt, not a clone
+sandbox claude-code --model opus                           # 'opus' is never an instance id
+sandbox claude-code 'explain this repo'                    # no such instance -> a prompt
 ```
 
 A bare word is only treated as an instance id if that instance already exists. Use `-i ID` and
@@ -275,7 +279,7 @@ A bare word is only treated as an instance id if that instance already exists. U
 
 ## How `--resume` survives ephemeral containers
 
-Claude Code keys session history off the absolute working directory: the config dir's `projects/` contains
+Claude Code keys session history off the absolute working directory: the profile's `.claude/projects/` contains
 one directory per project, named by the path with `/` replaced by `-`. Because the launcher always
 mounts the project at the same in-container path, every run of the same project resolves to the same
 key — `/projects/myapp` → `projects/-projects-myapp/` — and that directory lives on the host, so
@@ -283,9 +287,12 @@ the next container sees the previous one's sessions.
 
 Prompt history (up-arrow) is global, in `history.jsonl`, which is inside the same mount.
 
-Sessions from before the sandbox had its own config are still in the host's `~/.claude/projects/`.
-To carry them over, copy the `-projects-*` directories into
-`~/.local/share/claude-sandbox/claude/projects/`.
+History is per profile: `--profile work` has its own sessions, login and prompt history.
+
+Sessions from the host's `~/.claude/projects/`, or from the pre-profile sandbox config
+(`~/.local/share/claude-sandbox/claude/projects/`, which is no longer read), can be carried over by
+copying the `-projects-*` directories into
+`~/.local/share/claude-sandbox/profiles/claude-code/<profile>/.claude/projects/`.
 
 **The mount name is the project identity, not the host path.** Two different host directories with
 the same basename share session history. Pass `-w othername` (or `-m dir:othername`) when you want
@@ -317,7 +324,7 @@ Debian trixie, plus:
 
 Auto-update is disabled (`DISABLE_AUTOUPDATER=1`). The config dir outlives every container, so an
 in-container update would churn it and re-download the binary on every run. The image is the update
-unit — `claude-sandbox --build` pulls the current release.
+unit — `sandbox claude-code --build` pulls the current release.
 
 ## Host integration
 
@@ -356,28 +363,58 @@ unit — `claude-sandbox --build` pulls the current release.
       path = ~/.gitconfig-acme
   ```
 
+## Profiles
+
+Every app keeps its persistent config in a named profile, `--profile NAME` (default `default`, or
+`$CLAUDE_SANDBOX_PROFILE`). A profile is a directory holding the config entries the app declares in
+`APP_PROFILE`, each bind-mounted read-write at the same path under the container's home:
+
+| App | Entries |
+|---|---|
+| `claude-code` | `~/.claude/`, `~/.claude.json` (login, settings, plugins, session and prompt history) |
+| `firefox` | `~/profile/` (the Firefox profile) |
+
+```
+~/.local/share/claude-sandbox/profiles/<app>/<name>/   # the entries; created mode 700 on first use
+~/.local/share/claude-sandbox/bindings/<app>/<name>    # the exit city it is bound to
+```
+
+```sh
+sandbox claude-code --profile work          # a second login and history, next to the default one
+sandbox firefox --list-profiles             # names and bound cities
+sandbox firefox --profile work --rebind     # accept the current exit city
+```
+
+- **A profile is bound to the exit city of its first run** and refused from any other city until
+  `--rebind`. The record lives outside the profile, so the sandbox cannot rewrite it. The binding is
+  written last, so a run refused for any other reason never binds a profile.
+- A bound profile is also refused when no exit city was checked (`--no-ip-check`, or `--net` with
+  the check off), except under `--net none`, where nothing can leave. A profile used without a
+  check stays unbound until its first checked run.
+- Firefox profiles are exclusive: a second container on the same profile is refused (found by the
+  `sandbox.app`/`sandbox.profile` labels every container carries). Claude Code profiles are not, so
+  a `--shell` next to a running session works.
+- Profiles start empty; nothing is migrated from the earlier `claude/`, `claude.json` and
+  `firefox/` directories under `~/.local/share/claude-sandbox/`.
+
 ## Other apps: `sandbox <app>`
 
-`claude-sandbox` is `sandbox claude`. The seal — host bridge, exit-IP/city allowlist, `TZ` from the
-exit city, `--pids-limit` — lives in `sandbox` and `lib/seal.sh` and is the same for every app; an
-app is a directory under `apps/` (`app.sh`, optional `validate.sh`, `prepare.sh`, a `Dockerfile`).
-The contract is documented at the top of `sandbox`.
+The seal — host bridge, exit-IP/city allowlist, `TZ` from the exit city, `--pids-limit` — lives in
+`sandbox` and `lib/seal.sh`, and profiles in `lib/profile.sh`; both are the same for every app. An app
+is a directory under `apps/` (`app.sh`, optional `validate.sh`, `prepare.sh`, a `Dockerfile`). The
+contract is documented at the top of `sandbox`.
 
 ### Firefox
 
 ```sh
 sandbox firefox --build --no-run          # once
-sandbox firefox                           # profile "default", kept under ~/.local/share/claude-sandbox/firefox
+sandbox firefox                           # profile "default", see Profiles
 sandbox firefox --profile work --audio --gpu
-sandbox firefox --profile-dir ~/.mozilla/firefox/abcd.work     # use a host profile directory as it is
-sandbox firefox --list-profiles
 sandbox firefox -- --private-window       # everything after -- goes to firefox
 ```
 
 - The seal cannot be disabled: `--no-ip-check`, `--no-bridge`, `--net none` and a `--docker-arg --network`
   are refused. Nothing here changes the exit-IP check itself.
-- **A profile is bound to the exit city it was first launched from** (records in `.../firefox/bindings/`,
-  outside the profile) and refused from any other city until `--rebind`.
 - The display is the **host's Wayland socket**, mounted into the container. A Wayland client can do
   whatever your compositor lets any client do, so this is weaker than a nested display; the status
   line says `display:wayland`.
@@ -388,8 +425,8 @@ sandbox firefox -- --private-window       # everything after -- goes to firefox
   Regenerate with `apps/firefox/update-seccomp.sh`. `--seccomp-unconfined` drops seccomp and AppArmor
   instead; `--no-content-sandbox` keeps docker's default profile and turns Firefox's sandbox off.
 - No capabilities, `no-new-privileges`; `$HOME` is a tmpfs, so only the profile survives the container.
-  `--profile-dir` profiles may be upgraded in place by the sandbox's Firefox, but nothing of ours is written
-  into them: the settings below are default-branch prefs mounted from `apps/firefox/sandbox-prefs.js`.
+  Nothing of ours is written into the profile: the settings below are default-branch prefs mounted from
+  `apps/firefox/sandbox-prefs.js`.
 - **Looking like an average machine, with the clock in the exit city.** Only Firefox settings, no injected
   JavaScript. `privacy.fingerprintingProtection` with `overrides = "+AllTargets,-JSDateTimeUTC"` turns on every
   resist-fingerprinting spoof (Windows UA/platform, core count, screen and pixel ratio, WebGL strings, locale,
@@ -404,15 +441,14 @@ sandbox firefox -- --private-window       # everything after -- goes to firefox
   licensed and are not fetched: point `--fonts-dir` at fonts from a Windows install you own (tag `fonts:own`).
   Without them the profile is closer to average, not average. Not covered: TCP/IP and TLS/HTTP2 fingerprints,
   the real GPU behind WebGL, Linux-only fonts that remain (DejaVu, Noto, Liberation).
-- One container per profile; a host Firefox holding the profile's `lock` also blocks it.
+- One container per profile.
 
 ## Caveats
 
 - The host's `~/.claude` and `~/.claude.json` are **not** mounted. They name hooks, MCP servers and
   a status line that the host's `claude` runs, so a sandbox that could write them could run
-  commands on the host. The sandbox has its own config instead (`$CLAUDE_SANDBOX_CONFIG_DIR`,
-  `$CLAUDE_SANDBOX_CONFIG_JSON`), with its own login, settings, plugins and history. Pointing those
-  back at `~/.claude` works, and gives that boundary up.
+  commands on the host. The sandbox has its own config instead, in its [profile](#profiles), with
+  its own login, settings, plugins and history.
 - The default container has no capabilities and `no-new-privileges`, so setuid binaries do nothing.
   `--containers` cannot have either, since rootless podman needs setuid `newuidmap`. Both modes cap
   processes at 4096 (`--docker-arg --pids-limit=N` to change it).
@@ -424,7 +460,7 @@ sandbox firefox -- --private-window       # everything after -- goes to firefox
   refuses to reuse an instance whose `origin` is a different repo rather than silently merging them.
 - Only mounted directories are reachable. Everything else the container writes disappears on exit,
   including anything installed with `apt`, `npm -g`, `pip`, `uv tool install`, or `go install`.
-  Add it to `apps/claude/Dockerfile` if you need it to stick.
+  Add it to `apps/claude-code/Dockerfile` if you need it to stick.
 - The image is built for the uid:gid of whoever ran `--build`. On a machine with several users, each
   needs their own build (`--image claude-sandbox:alice`); the launcher warns when the ids don't match
   and keeps going — files stay correctly owned, the container user just has no name.

@@ -1,4 +1,4 @@
-# claude app for sandbox: Claude Code in an ephemeral container.
+# claude-code app for sandbox: Claude Code in an ephemeral container.
 #
 #   * $PWD is mounted at /projects/<name>; that stable in-container path is what
 #     makes session history (and therefore --resume) survive across containers.
@@ -8,8 +8,8 @@
 #   * The container runs as the calling user's uid:gid, so files it writes into
 #     mounted projects stay owned by you on the host.
 #   * The container itself is --rm and holds no state. Everything persistent
-#     lives in the sandbox's own Claude Code config (never the host's ~/.claude)
-#     and the instance root, which are bind-mounted in.
+#     lives in the profile — the sandbox's own Claude Code config, never the
+#     host's ~/.claude — and the instance root, which are bind-mounted in.
 #
 # The app contract (see sandbox): this file defines the variables below plus app_usage and
 # app_parse_arg; validate.sh and prepare.sh are sourced at top level at the right moments.
@@ -17,12 +17,11 @@
 IMAGE="${CLAUDE_SANDBOX_IMAGE:-claude-sandbox:latest}"
 APP_KEEP_PARENT=0   # prepare.sh sets 1 when something has to be cleaned up after the container
 
-# The sandbox gets a Claude Code config of its own, not the host's ~/.claude:
-# that directory and ~/.claude.json name hooks, MCP servers and a statusLine
-# that the host's claude runs, so a writable mount of them would let the sandbox
-# put commands on the host.
-CONFIG_DIR="${CLAUDE_SANDBOX_CONFIG_DIR:-$STATE_ROOT/claude}"
-CONFIG_JSON="${CLAUDE_SANDBOX_CONFIG_JSON:-$STATE_ROOT/claude.json}"
+# The profile is a Claude Code config of the sandbox's own, not the host's
+# ~/.claude: that directory and ~/.claude.json name hooks, MCP servers and a
+# statusLine that the host's claude runs, so a writable mount of them would let
+# the sandbox put commands on the host. It holds the sandbox's login.
+APP_PROFILE=(dir:.claude "file:.claude.json:{}")
 INSTANCE_ROOT="${CLAUDE_SANDBOX_INSTANCE_ROOT:-$STATE_ROOT/instances}"
 NETRC_FILE="${CLAUDE_SANDBOX_NETRC:-${XDG_CONFIG_HOME:-$HOME/.config}/claude-sandbox/netrc}"
 
@@ -193,7 +192,7 @@ remove_instance() {
   rm -rf -- "$dir" "$INSTANCE_ROOT/.locks/$id.lock"
   info "removed $dir"
   # Session history is keyed by container path and is not ours to delete.
-  info "session history for $PROJECT_ROOT/$id remains in $CONFIG_DIR/projects/-projects-$id"
+  info "session history for $PROJECT_ROOT/$id remains in each profile's .claude/projects/-projects-$id under $PROFILE_ROOT"
 }
 
 # --ssh-hosts takes a comma list and may repeat. Names go into a generated ssh
@@ -287,8 +286,6 @@ Environment:
 EOF
   core_usage_env
   cat <<EOF
-  CLAUDE_SANDBOX_CONFIG_DIR (default: $CONFIG_DIR)
-  CLAUDE_SANDBOX_CONFIG_JSON (default: $CONFIG_JSON)
   CLAUDE_SANDBOX_INSTANCE_ROOT (default: $INSTANCE_ROOT)
   CLAUDE_SANDBOX_NETRC (default: $NETRC_FILE)
 EOF

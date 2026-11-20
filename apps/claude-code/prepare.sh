@@ -1,4 +1,4 @@
-# claude app: clone the instance, mount the project and the sandbox's Claude config, decide what
+# claude-code app: clone the instance, mount the project, decide what
 # git and ssh credentials the sandbox gets, and build the claude command line.
 # Sourced at top level by sandbox, after the build and the seal checks, so everything it declares
 # is global and $exit_* / $NET are known.
@@ -69,12 +69,11 @@ if [[ -n "$instance_id" ]]; then
   # wonder why claude cannot see the directory they launched from.
   info "working in $PROJECT_ROOT/$instance_id (\$PWD is not mounted)"
 
-  running="$(docker ps --filter "name=^claude-sandbox-$instance_id-[0-9]\+\$" --format '{{.Names}}' 2>/dev/null || true)"
+  running="$(docker ps --filter "name=^sandbox-claude-code-$instance_id-[0-9]\+\$" --format '{{.Names}}' 2>/dev/null || true)"
   [[ -z "$running" ]] || warn "instance '$instance_id' is already open in $running"
 fi
 
 # --- mounts ----------------------------------------------------------------
-declare -a mount_flags=()
 declare -A used_names=()
 
 # A mounted repo is read-write except for .git/config and .git/hooks. Both can
@@ -136,20 +135,6 @@ for spec in ${extra_mounts[@]+"${extra_mounts[@]}"}; do
   protect_git "$path" "$PROJECT_ROOT/$name"
   add_dir_args+=(--add-dir "$PROJECT_ROOT/$name")
 done
-
-# --- persistent Claude Code state -----------------------------------------
-# Bind-mounting a missing source makes Docker create a directory, which would
-# break .claude.json, so make sure both exist with the right type first. They
-# hold the sandbox's Claude login, hence the umask.
-if [[ ! -e "$CONFIG_JSON" ]]; then
-  ( umask 077; mkdir -p "$(dirname "$CONFIG_JSON")"; printf '{}\n' > "$CONFIG_JSON" )
-  info "new sandbox config in $CONFIG_DIR — log in once; host sessions and settings are not shared"
-fi
-( umask 077; mkdir -p "$CONFIG_DIR" )
-[[ -f "$CONFIG_JSON" ]] || die "$CONFIG_JSON exists but is not a regular file"
-
-mount_flags+=(-v "$CONFIG_DIR:$CONTAINER_HOME/.claude")
-mount_flags+=(-v "$CONFIG_JSON:$CONTAINER_HOME/.claude.json")
 
 # --- host conveniences -----------------------------------------------------
 [[ -f "$HOME/.gitconfig" ]] && mount_flags+=(-v "$HOME/.gitconfig:$CONTAINER_HOME/.gitconfig:ro")
@@ -426,7 +411,6 @@ fi
 # What the session can reach, for claude-sandbox-statusline. Tags describe what
 # was forwarded, not what was asked for: --git with a dead agent socket but a
 # netrc can only do what the netrc allows, so it reads git-ro.
-declare -a sandbox_tags=()
 if [[ $agent_forwarded -eq 1 ]]; then
   sandbox_tags+=(git)
 else
@@ -458,4 +442,4 @@ else
 fi
 
 APP_WORKDIR="$PROJECT_ROOT/$workdir_name"
-APP_NAME="claude-sandbox-$workdir_name"
+APP_NAME="$workdir_name"

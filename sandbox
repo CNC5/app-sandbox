@@ -10,7 +10,10 @@
 # baseline hardening (--pids-limit, plus whatever the app adds) is applied.
 #
 # An app is a directory apps/<name>/ holding:
-#   app.sh       sourced first. Sets IMAGE (and may set APP_KEEP_PARENT=1), and defines
+#   app.sh       sourced first. Sets IMAGE and APP_PROFILE (the config entries a profile holds, each
+#                dir:REL or file:REL[:SEED], REL relative to the container's home; see lib/profile.sh),
+#                may set APP_PROFILE_EXCLUSIVE=1 (one container per profile) and APP_KEEP_PARENT=1,
+#                and defines
 #                  app_usage        print the app's --help (may call core_usage_options/core_usage_env)
 #                  app_parse_arg    called with "$@" at the first argument the core does not own; sets
 #                                   APP_SHIFT to the number it consumed (>= 1); unknown arguments go
@@ -18,8 +21,9 @@
 #   validate.sh  optional; sourced at top level after parsing, before docker is touched
 #   prepare.sh   sourced at top level after the image exists and the seal checks passed ($exit_ip,
 #                $exit_city, $exit_tz are set). Fills mount_flags, auto_env, security_flags, sandbox_tags,
-#                cmd, and sets APP_NAME (container name prefix), APP_WORKDIR, optionally APP_ANNOUNCE=1
-#                to print the final tags (for apps with no status line).
+#                cmd, and sets APP_NAME (container name: sandbox-<app>-APP_NAME-<pid>), APP_WORKDIR,
+#                optionally APP_ANNOUNCE=1 to print the final tags (for apps with no status line).
+#                The profile is already mounted then; $profile_name and $PROFILE_DIR name it.
 #   Dockerfile   built with apps/<name>/ as the context by --build
 # validate.sh and prepare.sh are sourced, not run in functions, so their `declare`s stay global.
 
@@ -27,7 +31,7 @@ set -euo pipefail
 
 SELF="$(readlink -f "${BASH_SOURCE[0]}")"
 SCRIPT_DIR="$(dirname "$SELF")"
-PROG="${SANDBOX_PROG:-$(basename "$SELF")}"
+PROG="$(basename "$SELF")"
 
 # shellcheck source=lib/common.sh
 source "$SCRIPT_DIR/lib/common.sh"
@@ -45,6 +49,7 @@ fi
 APP="$1"; shift
 [[ "$APP" =~ ^[a-z][a-z0-9-]*$ && -f "$SCRIPT_DIR/apps/$APP/app.sh" ]] || die "no such app: $APP (apps: $(list_apps))"
 APP_DIR="$SCRIPT_DIR/apps/$APP"
+PROG="$PROG $APP"
 
 NET="${CLAUDE_SANDBOX_NET:-}"
 BRIDGE="${CLAUDE_SANDBOX_BRIDGE:-br-sandbox}"
@@ -68,6 +73,9 @@ ip_check=1        # refuse to start unless the exit IP is on the allowlist
 exit_ip=""
 exit_city=""
 exit_tz=""         # timezone of the exit city, becomes TZ in the sandbox
+profile_name="${CLAUDE_SANDBOX_PROFILE:-default}"
+rebind=0          # --rebind: accept the current exit city for a profile bound to another
+do_list_profiles=0
 
 declare -a env_flags=()      # user's -e flags
 declare -a auto_env=()       # launcher-derived -e flags; emitted before the user's
@@ -83,16 +91,27 @@ APP_NAME=""
 APP_WORKDIR=""
 APP_ANNOUNCE=0
 APP_KEEP_PARENT=0
+declare -a APP_PROFILE=()
+APP_PROFILE_EXCLUSIVE=0
 
 # shellcheck source=/dev/null
 source "$APP_DIR/app.sh"
+[[ ${#APP_PROFILE[@]} -gt 0 ]] || die "app $APP does not set APP_PROFILE"
+# shellcheck source=lib/profile.sh
+source "$SCRIPT_DIR/lib/profile.sh"
 
 usage() { app_usage; }
 
 core_usage_options() {
   cat <<EOT
+      --profile NAME      Use profile NAME (default: $profile_name), kept in
+                          \$STATE_ROOT/profiles/$APP/NAME and mounted
+                          read-write. It holds $(profile_entries).
+      --rebind            A profile is bound to the exit city of its first run
+                          and refused from any other. Re-bind it to this one.
+      --list-profiles     List this app's profiles and their cities, and exit.
   -e, --env VAR[=VALUE]   Pass an environment variable through. Repeatable.
-      --net MODE          Docker network mode (e.g. none). Replaces the bridge.
+      --net MODE         Docker network mode (e.g. none). Replaces the bridge.
       --bridge NAME       Host bridge interface to attach to (default: $BRIDGE).
                           The bridge is expected to route to an egress
                           interface itself; the sandbox is attached to it with
@@ -116,6 +135,7 @@ EOT
 
 core_usage_env() {
   cat <<EOT
+  CLAUDE_SANDBOX_PROFILE (default: default)
   CLAUDE_SANDBOX_NET,
   CLAUDE_SANDBOX_BRIDGE (default: $BRIDGE)
   CLAUDE_SANDBOX_BRIDGE_SUBNET (optional; default: the bridge's own IPv4 subnet)
@@ -129,6 +149,12 @@ EOT
 # --- argument parsing ------------------------------------------------------
 while [[ $# -gt 0 ]]; do
   case "$1" in
+    --profile)
+      [[ $# -ge 2 ]] || die "$1 requires an argument"
+      profile_name="$2"; shift 2 ;;
+    --profile=*) profile_name="${1#*=}"; shift ;;
+    --rebind)    rebind=1; shift ;;
+    --list-profiles) do_list_profiles=1; shift ;;
     -e|--env)
       [[ $# -ge 2 ]] || die "$1 requires an argument"
       env_flags+=(-e "$2"); shift 2 ;;
@@ -166,6 +192,9 @@ if [[ -z "$NET" ]]; then
   if [[ $use_bridge -eq 1 ]]; then NET="claude-sandbox-$BRIDGE"; bridge_attached=1
   else NET=bridge; fi
 fi
+
+if [[ $do_list_profiles -eq 1 ]]; then list_profiles; exit 0; fi
+is_plausible_id "$profile_name" || die "not a usable profile name: $profile_name"
 
 [[ ! -f "$APP_DIR/validate.sh" ]] || source "$APP_DIR/validate.sh"
 
@@ -218,6 +247,10 @@ if [[ $ip_check -eq 1 ]]; then
   fi
 fi
 
+# --- profile ---------------------------------------------------------------
+check_profile_binding
+prepare_profile
+
 # --- the app: mounts, credentials, command ---------------------------------
 # shellcheck source=/dev/null
 source "$APP_DIR/prepare.sh"
@@ -252,7 +285,9 @@ declare -a run_cmd=(docker run --rm --init \
   "${tty_flags[@]}" \
   --user "$HOST_UID:$HOST_GID" \
   --hostname claude-sandbox \
-  --name "$APP_NAME-$$" \
+  --name "sandbox-$APP-$APP_NAME-$$" \
+  --label "sandbox.app=$APP" \
+  --label "sandbox.profile=$profile_name" \
   --network "$NET" \
   -e "HOME=$CONTAINER_HOME" \
   -w "$APP_WORKDIR" \
@@ -263,6 +298,8 @@ declare -a run_cmd=(docker run --rm --init \
   ${docker_extra[@]+"${docker_extra[@]}"} \
   "$IMAGE" \
   "${cmd[@]}")
+
+bind_profile
 
 if [[ $APP_KEEP_PARENT -eq 0 ]]; then
   exec "${run_cmd[@]}"

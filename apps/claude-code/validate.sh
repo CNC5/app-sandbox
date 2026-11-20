@@ -1,4 +1,4 @@
-# claude app: refuse inconsistent instance options before anything touches docker.
+# claude-code app: refuse inconsistent instance options before anything touches docker.
 # Sourced at top level by sandbox right after argument parsing.
 
 # --- repo instances --------------------------------------------------------
