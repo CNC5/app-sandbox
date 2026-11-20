@@ -356,6 +356,56 @@ unit — `claude-sandbox --build` pulls the current release.
       path = ~/.gitconfig-acme
   ```
 
+## Other apps: `sandbox <app>`
+
+`claude-sandbox` is `sandbox claude`. The seal — host bridge, exit-IP/city allowlist, `TZ` from the
+exit city, `--pids-limit` — lives in `sandbox` and `lib/seal.sh` and is the same for every app; an
+app is a directory under `apps/` (`app.sh`, optional `validate.sh`, `prepare.sh`, a `Dockerfile`).
+The contract is documented at the top of `sandbox`.
+
+### Firefox
+
+```sh
+sandbox firefox --build --no-run          # once
+sandbox firefox                           # profile "default", kept under ~/.local/share/claude-sandbox/firefox
+sandbox firefox --profile work --audio --gpu
+sandbox firefox --profile-dir ~/.mozilla/firefox/abcd.work     # use a host profile directory as it is
+sandbox firefox --list-profiles
+sandbox firefox -- --private-window       # everything after -- goes to firefox
+```
+
+- The seal cannot be disabled: `--no-ip-check`, `--no-bridge`, `--net none` and a `--docker-arg --network`
+  are refused. Nothing here changes the exit-IP check itself.
+- **A profile is bound to the exit city it was first launched from** (records in `.../firefox/bindings/`,
+  outside the profile) and refused from any other city until `--rebind`.
+- The display is the **host's Wayland socket**, mounted into the container. A Wayland client can do
+  whatever your compositor lets any client do, so this is weaker than a nested display; the status
+  line says `display:wayland`.
+- Firefox's own content sandbox needs user namespaces, which docker's default seccomp profile refuses.
+  The default is `apps/firefox/seccomp.json`: docker's default profile plus `unshare`, `clone` and
+  `chroot` (`ff-sandbox:seccomp`), with AppArmor on and no capabilities. `mount`, `setns`, `bpf` etc. stay
+  denied, but a process can now create user namespaces, so the kernel attack surface it reaches grows.
+  Regenerate with `apps/firefox/update-seccomp.sh`. `--seccomp-unconfined` drops seccomp and AppArmor
+  instead; `--no-content-sandbox` keeps docker's default profile and turns Firefox's sandbox off.
+- No capabilities, `no-new-privileges`; `$HOME` is a tmpfs, so only the profile survives the container.
+  `--profile-dir` profiles may be upgraded in place by the sandbox's Firefox, but nothing of ours is written
+  into them: the settings below are default-branch prefs mounted from `apps/firefox/sandbox-prefs.js`.
+- **Looking like an average machine, with the clock in the exit city.** Only Firefox settings, no injected
+  JavaScript. `privacy.fingerprintingProtection` with `overrides = "+AllTargets,-JSDateTimeUTC"` turns on every
+  resist-fingerprinting spoof (Windows UA/platform, core count, screen and pixel ratio, WebGL strings, locale,
+  timer precision, ...) except the UTC clock; full `privacy.resistFingerprinting` would force UTC and ignore the
+  overrides, so it stays off. Plus letterboxing, `privacy.spoof_english=2` (Accept-Language `en-US, en`),
+  WebRTC to the default address only and geolocation off. Tag `fp:fpp`.
+- **Fonts.** On Debian Firefox cannot tell which distro fonts are standard (`Linux Unknown` in `about:support`),
+  so its font-visibility spoofing does nothing and pages see every installed font. The image therefore installs
+  Microsoft's core fonts (Arial, Times New Roman, Courier New, Verdana, Georgia, ...) from debian contrib; the
+  build downloads them under Microsoft's EULA, which building accepts for you (`CLAUDE_SANDBOX_MSCOREFONTS=0` at
+  `--build` skips them). A real Windows machine also has Segoe UI, Calibri, Consolas and others that are not freely
+  licensed and are not fetched: point `--fonts-dir` at fonts from a Windows install you own (tag `fonts:own`).
+  Without them the profile is closer to average, not average. Not covered: TCP/IP and TLS/HTTP2 fingerprints,
+  the real GPU behind WebGL, Linux-only fonts that remain (DejaVu, Noto, Liberation).
+- One container per profile; a host Firefox holding the profile's `lock` also blocks it.
+
 ## Caveats
 
 - The host's `~/.claude` and `~/.claude.json` are **not** mounted. They name hooks, MCP servers and
@@ -374,7 +424,7 @@ unit — `claude-sandbox --build` pulls the current release.
   refuses to reuse an instance whose `origin` is a different repo rather than silently merging them.
 - Only mounted directories are reachable. Everything else the container writes disappears on exit,
   including anything installed with `apt`, `npm -g`, `pip`, `uv tool install`, or `go install`.
-  Add it to the Dockerfile if you need it to stick.
+  Add it to `apps/claude/Dockerfile` if you need it to stick.
 - The image is built for the uid:gid of whoever ran `--build`. On a machine with several users, each
   needs their own build (`--image claude-sandbox:alice`); the launcher warns when the ids don't match
   and keeps going — files stay correctly owned, the container user just has no name.

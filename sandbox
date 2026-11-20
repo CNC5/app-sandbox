@@ -1,0 +1,273 @@
+#!/usr/bin/env bash
+#
+# sandbox — run an app inside an ephemeral, sealed docker container.
+#
+#   sandbox <app> [options] [app args...]       apps: see apps/
+#
+# The seal is app-independent and lives here and in lib/seal.sh: the container is attached to the
+# host bridge (no masquerading), the launcher refuses to start unless the network's exit IP is on
+# the ip=city allowlist and geolocates to the expected city, TZ is set from that city, and the
+# baseline hardening (--pids-limit, plus whatever the app adds) is applied.
+#
+# An app is a directory apps/<name>/ holding:
+#   app.sh       sourced first. Sets IMAGE (and may set APP_KEEP_PARENT=1), and defines
+#                  app_usage        print the app's --help (may call core_usage_options/core_usage_env)
+#                  app_parse_arg    called with "$@" at the first argument the core does not own; sets
+#                                   APP_SHIFT to the number it consumed (>= 1); unknown arguments go
+#                                   to app_args, which prepare.sh turns into the command
+#   validate.sh  optional; sourced at top level after parsing, before docker is touched
+#   prepare.sh   sourced at top level after the image exists and the seal checks passed ($exit_ip,
+#                $exit_city, $exit_tz are set). Fills mount_flags, auto_env, security_flags, sandbox_tags,
+#                cmd, and sets APP_NAME (container name prefix), APP_WORKDIR, optionally APP_ANNOUNCE=1
+#                to print the final tags (for apps with no status line).
+#   Dockerfile   built with apps/<name>/ as the context by --build
+# validate.sh and prepare.sh are sourced, not run in functions, so their `declare`s stay global.
+
+set -euo pipefail
+
+SELF="$(readlink -f "${BASH_SOURCE[0]}")"
+SCRIPT_DIR="$(dirname "$SELF")"
+PROG="${SANDBOX_PROG:-$(basename "$SELF")}"
+
+# shellcheck source=lib/common.sh
+source "$SCRIPT_DIR/lib/common.sh"
+# shellcheck source=lib/seal.sh
+source "$SCRIPT_DIR/lib/seal.sh"
+
+list_apps() {
+  local d
+  for d in "$SCRIPT_DIR"/apps/*/app.sh; do d="${d%/app.sh}"; printf '%s ' "${d##*/}"; done
+}
+if [[ $# -eq 0 || "$1" == -h || "$1" == --help ]]; then
+  printf 'Usage: %s <app> [options] [app args...]\napps: %s\n%s <app> --help for an app'"'"'s options.\n' "$PROG" "$(list_apps)" "$PROG"
+  [[ $# -gt 0 ]]; exit
+fi
+APP="$1"; shift
+[[ "$APP" =~ ^[a-z][a-z0-9-]*$ && -f "$SCRIPT_DIR/apps/$APP/app.sh" ]] || die "no such app: $APP (apps: $(list_apps))"
+APP_DIR="$SCRIPT_DIR/apps/$APP"
+
+NET="${CLAUDE_SANDBOX_NET:-}"
+BRIDGE="${CLAUDE_SANDBOX_BRIDGE:-br-sandbox}"
+BRIDGE_SUBNET="${CLAUDE_SANDBOX_BRIDGE_SUBNET:-}"
+BRIDGE_IP_RANGE="${CLAUDE_SANDBOX_BRIDGE_IP_RANGE:-}"
+# Docker (27+) drops packets addressed to a container unless they arrive on its own
+# bridge, which kills replies routed in from the bridge's egress. "routed" turns
+# that off; "" leaves docker's default.
+BRIDGE_GATEWAY_MODE="${CLAUDE_SANDBOX_BRIDGE_GATEWAY_MODE-routed}"
+ALLOWED_IPS="${CLAUDE_SANDBOX_ALLOWED_IPS:-}"
+ALLOWED_IPS_FILE="${CLAUDE_SANDBOX_ALLOWED_IPS_FILE:-${XDG_CONFIG_HOME:-$HOME/.config}/claude-sandbox/allowed-ips}"
+STATE_ROOT="${XDG_DATA_HOME:-$HOME/.local/share}/claude-sandbox"
+
+CONTAINER_HOME=/home/claude
+PROJECT_ROOT=/projects
+
+do_build=0
+run_after_build=1
+use_bridge=1      # attach to the host bridge; --no-bridge or --net turns it off
+ip_check=1        # refuse to start unless the exit IP is on the allowlist
+exit_ip=""
+exit_city=""
+exit_tz=""         # timezone of the exit city, becomes TZ in the sandbox
+
+declare -a env_flags=()      # user's -e flags
+declare -a auto_env=()       # launcher-derived -e flags; emitted before the user's
+declare -a app_args=()       # what the app did not recognise, for it to forward
+declare -a docker_extra=()
+declare -a security_flags=()
+declare -a mount_flags=()
+declare -a sandbox_tags=()
+declare -a cmd=()
+declare -a APP_BUILD_ARGS=()   # extra docker build args from app.sh
+APP_SHIFT=1
+APP_NAME=""
+APP_WORKDIR=""
+APP_ANNOUNCE=0
+APP_KEEP_PARENT=0
+
+# shellcheck source=/dev/null
+source "$APP_DIR/app.sh"
+
+usage() { app_usage; }
+
+core_usage_options() {
+  cat <<EOT
+  -e, --env VAR[=VALUE]   Pass an environment variable through. Repeatable.
+      --net MODE          Docker network mode (e.g. none). Replaces the bridge.
+      --bridge NAME       Host bridge interface to attach to (default: $BRIDGE).
+                          The bridge is expected to route to an egress
+                          interface itself; the sandbox is attached to it with
+                          a docker network and masquerading left to the bridge.
+      --no-bridge         Use docker's own default bridge network instead.
+      --no-ip-check       Skip the exit-IP check. By default the sandbox asks
+                          ip-api.com, from inside the sandbox network, what its
+                          exit IP is and refuses to start unless it is in the
+                          allowlist of ip=city entries
+                          (\$CLAUDE_SANDBOX_ALLOWED_IPS, comma separated, or
+                          the file below; IPs and IPv4 CIDRs) and that the
+                          geolocated city matches. TZ is set from that city.
+      --image TAG         Image to use (default: $IMAGE).
+      --build             (Re)build the image before running. Use this to
+                          update the app — the image is the update unit.
+      --no-run            With --build: build only, do not run.
+      --docker-arg ARG    Extra raw argument for 'docker run'. Repeatable.
+  -h, --help              This help.
+EOT
+}
+
+core_usage_env() {
+  cat <<EOT
+  CLAUDE_SANDBOX_NET,
+  CLAUDE_SANDBOX_BRIDGE (default: $BRIDGE)
+  CLAUDE_SANDBOX_BRIDGE_SUBNET (optional; default: the bridge's own IPv4 subnet)
+  CLAUDE_SANDBOX_BRIDGE_GATEWAY_MODE (default routed; empty = docker's default, which drops routed-in replies)
+  CLAUDE_SANDBOX_BRIDGE_IP_RANGE (optional; sub-range docker assigns from, to stay clear of a DHCP pool)
+  CLAUDE_SANDBOX_ALLOWED_IPS (comma separated ip=city; overrides the file)
+  CLAUDE_SANDBOX_ALLOWED_IPS_FILE (default: $ALLOWED_IPS_FILE)
+EOT
+}
+
+# --- argument parsing ------------------------------------------------------
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -e|--env)
+      [[ $# -ge 2 ]] || die "$1 requires an argument"
+      env_flags+=(-e "$2"); shift 2 ;;
+    --env=*)     env_flags+=(-e "${1#*=}"); shift ;;
+    --net)
+      [[ $# -ge 2 ]] || die "$1 requires an argument"
+      NET="$2"; shift 2 ;;
+    --net=*)     NET="${1#*=}"; shift ;;
+    --bridge)
+      [[ $# -ge 2 ]] || die "$1 requires an argument"
+      BRIDGE="$2"; shift 2 ;;
+    --bridge=*)  BRIDGE="${1#*=}"; shift ;;
+    --no-bridge) use_bridge=0; shift ;;
+    --no-ip-check) ip_check=0; shift ;;
+    --image)
+      [[ $# -ge 2 ]] || die "$1 requires an argument"
+      IMAGE="$2"; shift 2 ;;
+    --image=*)   IMAGE="${1#*=}"; shift ;;
+    --docker-arg)
+      [[ $# -ge 2 ]] || die "$1 requires an argument"
+      docker_extra+=("$2"); shift 2 ;;
+    --docker-arg=*) docker_extra+=("${1#*=}"); shift ;;
+    --build)     do_build=1; shift ;;
+    --no-run)    run_after_build=0; shift ;;
+    -h|--help)   usage; exit 0 ;;
+    --)          shift; app_args+=("$@"); break ;;
+    *)           app_parse_arg "$@"; shift "$APP_SHIFT" ;;
+  esac
+done
+
+# The default network is the host bridge. An explicit --net / $CLAUDE_SANDBOX_NET
+# takes its place; --no-bridge falls back to docker's own bridge network.
+bridge_attached=0
+if [[ -z "$NET" ]]; then
+  if [[ $use_bridge -eq 1 ]]; then NET="claude-sandbox-$BRIDGE"; bridge_attached=1
+  else NET=bridge; fi
+fi
+
+[[ ! -f "$APP_DIR/validate.sh" ]] || source "$APP_DIR/validate.sh"
+
+command -v docker >/dev/null 2>&1 || die "docker not found in PATH"
+
+# --- image -----------------------------------------------------------------
+HOST_UID="$(id -u)"
+HOST_GID="$(id -g)"
+
+if [[ $do_build -eq 0 ]] && ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
+  printf '%s: image %s not found, building it (this takes a few minutes)\n' "$PROG" "$IMAGE" >&2
+  do_build=1
+fi
+
+if [[ $do_build -eq 1 ]]; then
+  [[ -f "$APP_DIR/Dockerfile" ]] || die "no Dockerfile in $APP_DIR"
+  docker build \
+    --build-arg "UID=$HOST_UID" \
+    --build-arg "GID=$HOST_GID" \
+    ${APP_BUILD_ARGS[@]+"${APP_BUILD_ARGS[@]}"} \
+    -t "$IMAGE" \
+    "$APP_DIR"
+  [[ $run_after_build -eq 1 ]] || exit 0
+fi
+
+label() { docker image inspect -f "{{index .Config.Labels \"$1\"}}" "$IMAGE" 2>/dev/null || true; }
+img_uid="$(label sandbox.uid)"
+img_gid="$(label sandbox.gid)"
+if [[ -n "$img_uid" && ( "$img_uid" != "$HOST_UID" || "$img_gid" != "$HOST_GID" ) ]]; then
+  warn "image $IMAGE was built for ${img_uid}:${img_gid} but you are ${HOST_UID}:${HOST_GID};"
+  warn "files stay correctly owned, but the container user will be unnamed."
+  warn "run '$PROG --build' to rebuild for your ids."
+fi
+
+# --- network ---------------------------------------------------------------
+# Before the clone and the mounts, so a refusal costs nothing. It needs the
+# image (for curl), hence after the build.
+[[ $bridge_attached -eq 0 ]] || ensure_bridge_net
+for a in ${docker_extra[@]+"${docker_extra[@]}"}; do
+  case "$a" in
+    --network|--network=*|--net|--net=*)
+      warn "--docker-arg $a overrides the sandbox network; the exit-IP check ran against '$NET', not that." ;;
+  esac
+done
+if [[ $ip_check -eq 1 ]]; then
+  if [[ "$NET" == none ]]; then
+    warn "--net none: no exit to check, skipping the exit-IP check"
+  else
+    check_exit_ip
+  fi
+fi
+
+# --- the app: mounts, credentials, command ---------------------------------
+# shellcheck source=/dev/null
+source "$APP_DIR/prepare.sh"
+[[ -n "$APP_NAME" && -n "$APP_WORKDIR" && ${#cmd[@]} -gt 0 ]] || die "app $APP did not set APP_NAME, APP_WORKDIR and cmd"
+
+# A fork bomb stays in here. Threads count, so leave room for make -j and Go;
+# --docker-arg --pids-limit=N comes later and wins.
+security_flags+=(--pids-limit 4096)
+
+if [[ $bridge_attached -eq 1 ]]; then sandbox_tags+=("bridge:$BRIDGE")
+elif [[ "$NET" != bridge ]]; then sandbox_tags+=("net:$NET"); fi
+[[ -z "$exit_ip" ]]     || sandbox_tags+=(exit-ip:ok "city:${exit_city//[[:space:]]/_}" "tz:$exit_tz")
+auto_env+=(-e "CLAUDE_SANDBOX_FLAGS=${sandbox_tags[*]}")
+
+if [[ $APP_ANNOUNCE -eq 1 ]]; then info "${sandbox_tags[*]}"; fi
+for v in TERM COLORTERM; do
+  [[ -n "${!v:-}" ]] && auto_env+=(-e "$v=${!v}")
+done
+# The exit city's timezone wins over the host's TZ.
+if [[ -n "$exit_tz" ]]; then auto_env+=(-e "TZ=$exit_tz")
+elif [[ -n "${TZ:-}" ]]; then auto_env+=(-e "TZ=$TZ"); fi
+
+# Always keep stdin attached (so `echo cmd | $PROG --shell` works), but only
+# allocate a TTY when we actually have one (so `$PROG -p ... | jq` works too).
+declare -a tty_flags=(-i)
+[[ -t 0 && -t 1 ]] && tty_flags+=(-t)
+
+# auto_env comes before env_flags: docker keeps the LAST occurrence of a
+# duplicate key, so this is what makes an explicit -e override the launcher's
+# own value rather than the other way round.
+declare -a run_cmd=(docker run --rm --init \
+  "${tty_flags[@]}" \
+  --user "$HOST_UID:$HOST_GID" \
+  --hostname claude-sandbox \
+  --name "$APP_NAME-$$" \
+  --network "$NET" \
+  -e "HOME=$CONTAINER_HOME" \
+  -w "$APP_WORKDIR" \
+  ${security_flags[@]+"${security_flags[@]}"} \
+  "${mount_flags[@]}" \
+  ${auto_env[@]+"${auto_env[@]}"} \
+  ${env_flags[@]+"${env_flags[@]}"} \
+  ${docker_extra[@]+"${docker_extra[@]}"} \
+  "$IMAGE" \
+  "${cmd[@]}")
+
+if [[ $APP_KEEP_PARENT -eq 0 ]]; then
+  exec "${run_cmd[@]}"
+fi
+# The app asked for the parent to stay (claude --ssh-hosts: take the dedicated agent down with the container).
+rc=0
+"${run_cmd[@]}" || rc=$?
+exit "$rc"
