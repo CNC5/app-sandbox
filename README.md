@@ -318,6 +318,8 @@ Debian trixie, plus:
 - **Ansible** 14 — the full collection bundle, plus ansible-lint, molecule, ansible-navigator and
   yamllint, sharing one venv at `/opt/uv/tools/ansible` with the entry points symlinked onto
   `PATH`. Easily the largest thing in the image
+- **Playwright** 1.57 — the CLI and Node module, with Chromium and Firefox in
+  `/opt/playwright-browsers`. Chromium needs `--no-sandbox` unless the launcher has `--containers`
 - git, git-lfs, gh, openssh-client, ripgrep, fd, jq, curl/wget, and the usual shell tools
 - `git-credential-netrc-ro`, registered in `/etc/gitconfig` — the git half of
   [`--git-ro`](#reads-without-writes), and inert without a netrc to read

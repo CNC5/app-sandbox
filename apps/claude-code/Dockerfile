@@ -162,6 +162,23 @@ RUN set -eux; \
     rm -rf "/tmp/${tarball}" "/tmp/gh_${GH_VERSION}_linux_${gh_arch}"; \
     gh --version
 
+# --- browser testing: Playwright with Chromium and Firefox -----------------
+# Installed globally (the CLI, plus the `playwright` module for scripts: NODE_PATH
+# points at it) with the browsers in /opt, clear of ~, which the launcher replaces
+# with bind mounts. --with-deps pulls the system libraries and fonts the browsers
+# need via apt, hence the list cleanup. Chromium's own sandbox needs user
+# namespaces that Docker's default seccomp profile refuses, so launch it with
+# `--no-sandbox` (the container is the sandbox) or run the launcher with --containers.
+ARG PLAYWRIGHT_VERSION=1.57.0
+ENV PLAYWRIGHT_BROWSERS_PATH=/opt/playwright-browsers \
+    NODE_PATH=/usr/local/lib/node_modules
+RUN set -eux; \
+    npm install -g "playwright@${PLAYWRIGHT_VERSION}"; \
+    playwright install --with-deps chromium firefox; \
+    chmod -R a+rX /opt/playwright-browsers; \
+    rm -rf /var/lib/apt/lists/* /root/.npm /tmp/*; \
+    playwright --version
+
 # --- rootless containers: buildah builds, podman runs ----------------------
 # The container user has no root and no docker socket, so images are built and
 # run in a user namespace instead: newuidmap (uidmap) maps the subuid range
