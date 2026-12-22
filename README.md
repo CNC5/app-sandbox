@@ -24,8 +24,8 @@ rather than copying or `go install`ing it.
 
 ```sh
 git clone <this repo> ~/Documents/code/claude-sandbox   # or just have the directory
-make -C ~/Documents/code/claude-sandbox                 # builds ./sandbox
-ln -s ~/Documents/code/claude-sandbox/sandbox ~/.local/bin/sandbox
+make -C ~/Documents/code/claude-sandbox                 # builds ./app-sandbox
+ln -s ~/Documents/code/claude-sandbox/app-sandbox ~/.local/bin/sandbox
 ```
 
 Run `make` again after pulling changes to the launcher; `make test` runs the tests.

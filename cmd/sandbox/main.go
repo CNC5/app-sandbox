@@ -67,7 +67,7 @@ func run(args []string) int {
 		return 1
 	}
 	if fi, err := os.Stat(appDir); err != nil || !fi.IsDir() {
-		fmt.Fprintf(os.Stderr, "%s: no %s next to the binary — build it inside the repo: go build -o sandbox ./cmd/sandbox\n", msg.Prog, appDir)
+		fmt.Fprintf(os.Stderr, "%s: no %s next to the binary — build it inside the repo: make build\n", msg.Prog, appDir)
 		return 1
 	}
 	msg.Prog += " " + name
