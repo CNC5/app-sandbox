@@ -9,17 +9,17 @@ import (
 	"strconv"
 	"strings"
 
-	"claude-sandbox/internal/docker"
-	"claude-sandbox/internal/msg"
+	"app-sandbox/internal/docker"
+	"app-sandbox/internal/msg"
 )
 
 // Bridge is the host bridge the sandbox attaches to, through docker network Net.
 type Bridge struct {
 	Net         string
 	Name        string
-	Subnet      string // CLAUDE_SANDBOX_BRIDGE_SUBNET; default: the bridge's own
-	IPRange     string // CLAUDE_SANDBOX_BRIDGE_IP_RANGE
-	GatewayMode string // CLAUDE_SANDBOX_BRIDGE_GATEWAY_MODE; "" leaves docker's default
+	Subnet      string // APP_SANDBOX_BRIDGE_SUBNET; default: the bridge's own
+	IPRange     string // APP_SANDBOX_BRIDGE_IP_RANGE
+	GatewayMode string // APP_SANDBOX_BRIDGE_GATEWAY_MODE; "" leaves docker's default
 }
 
 // bridgeAddr is one global IPv4 address on the bridge and the network it is in. The network is
@@ -102,7 +102,7 @@ func (b Bridge) pickSubnet(addrs []bridgeAddr) (want, gw string, err error) {
 			for i, a := range addrs {
 				list[i] = a.String()
 			}
-			return "", "", fmt.Errorf("bridge '%s' has several IPv4 addresses (%s); say which subnet to use with CLAUDE_SANDBOX_BRIDGE_SUBNET, or remove a stale address (ip addr del ... dev %s).", b.Name, strings.Join(list, " "), b.Name)
+			return "", "", fmt.Errorf("bridge '%s' has several IPv4 addresses (%s); say which subnet to use with APP_SANDBOX_BRIDGE_SUBNET, or remove a stale address (ip addr del ... dev %s).", b.Name, strings.Join(list, " "), b.Name)
 		}
 	}
 	if pick != nil {
@@ -177,7 +177,9 @@ func (b Bridge) Ensure(d *docker.Docker) error {
 	c := d.Command(append(args, b.Net)...)
 	c.Stdout = nil
 	if c.Run() != nil {
-		return fmt.Errorf("could not create docker network %s on %s", b.Net, b.Name)
+		// Docker allows one network per bridge interface; the usual culprit is the network an
+		// earlier version (claude-sandbox-<bridge>) left on it.
+		return fmt.Errorf("could not create docker network %s on %s. If another docker network already owns the bridge (see docker network ls --filter driver=bridge; claude-sandbox-%s is the old name of this one), remove it with docker network rm", b.Net, b.Name, b.Name)
 	}
 	return nil
 }

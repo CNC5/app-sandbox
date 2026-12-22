@@ -5,9 +5,9 @@ package apps
 import (
 	"slices"
 
-	"claude-sandbox/internal/apps/claudecode"
-	"claude-sandbox/internal/apps/firefox"
-	"claude-sandbox/internal/launcher"
+	"app-sandbox/internal/apps/claudecode"
+	"app-sandbox/internal/apps/firefox"
+	"app-sandbox/internal/launcher"
 )
 
 var registry = map[string]func() launcher.App{

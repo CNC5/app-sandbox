@@ -15,8 +15,8 @@ func TestRender(t *testing.T) {
 
 func TestUserCommand(t *testing.T) {
 	for in, want := range map[string]string{
-		`{"statusLine":{"type":"command","command":"my-line"}}`:                 "my-line",
-		`{"statusLine":{"command":"/usr/local/bin/claude-sandbox-statusline"}}`: "",
+		`{"statusLine":{"type":"command","command":"my-line"}}`:              "my-line",
+		`{"statusLine":{"command":"/usr/local/bin/app-sandbox-statusline"}}`: "",
 		`{}`:       "",
 		`not json`: "",
 	} {

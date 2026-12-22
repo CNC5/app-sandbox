@@ -13,8 +13,8 @@ import (
 	"strings"
 	"syscall"
 
-	"claude-sandbox/internal/launcher"
-	"claude-sandbox/internal/msg"
+	"app-sandbox/internal/launcher"
+	"app-sandbox/internal/msg"
 )
 
 type sshSetup struct {
@@ -98,7 +98,7 @@ func (a *App) setupSSHHosts(r *launcher.Run) (sshSetup, error) {
 	if base == "" {
 		base = "/tmp"
 	}
-	dir, err := os.MkdirTemp(base, "claude-sandbox-ssh.")
+	dir, err := os.MkdirTemp(base, "app-sandbox-ssh.")
 	if err != nil {
 		return s, err
 	}

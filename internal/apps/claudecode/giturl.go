@@ -6,7 +6,7 @@ import (
 	"strings"
 	"unicode"
 
-	"claude-sandbox/internal/launcher"
+	"app-sandbox/internal/launcher"
 )
 
 var (

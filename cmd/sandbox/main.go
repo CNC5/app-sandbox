@@ -16,11 +16,11 @@ import (
 	"regexp"
 	"strings"
 
-	"claude-sandbox/internal/apps"
-	"claude-sandbox/internal/assets"
-	"claude-sandbox/internal/launcher"
-	"claude-sandbox/internal/msg"
-	"claude-sandbox/internal/profile"
+	"app-sandbox/internal/apps"
+	"app-sandbox/internal/assets"
+	"app-sandbox/internal/launcher"
+	"app-sandbox/internal/msg"
+	"app-sandbox/internal/profile"
 )
 
 var appName = regexp.MustCompile(`^[a-z][a-z0-9-]*$`)

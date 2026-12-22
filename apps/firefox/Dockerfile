@@ -45,20 +45,20 @@ RUN set -eux; \
 ARG UID=1000
 ARG GID=1000
 RUN set -eux; \
-    if ! getent group "${GID}" >/dev/null; then groupadd -g "${GID}" claude; fi; \
+    if ! getent group "${GID}" >/dev/null; then groupadd -g "${GID}" sandbox; fi; \
     if ! getent passwd "${UID}" >/dev/null; then \
-      useradd -m -u "${UID}" -g "${GID}" -s /bin/bash claude; \
+      useradd -m -u "${UID}" -g "${GID}" -s /bin/bash sandbox; \
     fi; \
     home="$(getent passwd "${UID}" | cut -d: -f6)"; \
-    if [ "${home}" != /home/claude ]; then \
-      mkdir -p /home/claude && chown "${UID}:${GID}" /home/claude; \
-      usermod -d /home/claude "$(getent passwd "${UID}" | cut -d: -f1)"; \
+    if [ "${home}" != /home/sandbox ]; then \
+      mkdir -p /home/sandbox && chown "${UID}:${GID}" /home/sandbox; \
+      usermod -d /home/sandbox "$(getent passwd "${UID}" | cut -d: -f1)"; \
     fi; \
-    mkdir -p /home/claude/profile; \
-    chown -R "${UID}:${GID}" /home/claude; \
+    mkdir -p /home/sandbox/profile; \
+    chown -R "${UID}:${GID}" /home/sandbox; \
     install -d -m 0700 -o "${UID}" -g "${GID}" "/run/user/${UID}"
 
-ENV HOME=/home/claude \
+ENV HOME=/home/sandbox \
     LANG=C.UTF-8 \
     LC_ALL=C.UTF-8 \
     XDG_RUNTIME_DIR=/run/user/${UID}
@@ -69,5 +69,5 @@ LABEL sandbox.uid="${UID}" \
       sandbox.description="Firefox sandbox"
 
 USER ${UID}:${GID}
-WORKDIR /home/claude
-CMD ["firefox", "--no-remote", "--profile", "/home/claude/profile"]
+WORKDIR /home/sandbox
+CMD ["firefox", "--no-remote", "--profile", "/home/sandbox/profile"]

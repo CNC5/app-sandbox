@@ -72,7 +72,7 @@ func LoadAllowed(list, file string) ([]Allowed, error) {
 		}
 	}
 	if len(out) == 0 {
-		return nil, fmt.Errorf("exit-IP check is on but no allowed IPs are configured. Set $CLAUDE_SANDBOX_ALLOWED_IPS or list one ip=city (IP or IPv4 CIDR) per line in %s (or pass --no-ip-check).", file)
+		return nil, fmt.Errorf("exit-IP check is on but no allowed IPs are configured. Set $APP_SANDBOX_ALLOWED_IPS or list one ip=city (IP or IPv4 CIDR) per line in %s (or pass --no-ip-check).", file)
 	}
 	return out, nil
 }

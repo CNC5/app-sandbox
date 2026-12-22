@@ -9,9 +9,9 @@ import (
 	"strings"
 	"syscall"
 
-	"claude-sandbox/internal/ids"
-	"claude-sandbox/internal/launcher"
-	"claude-sandbox/internal/msg"
+	"app-sandbox/internal/ids"
+	"app-sandbox/internal/launcher"
+	"app-sandbox/internal/msg"
 )
 
 // A repo instance is a persistent host directory holding a clone, bind-mounted at /projects/<id>.

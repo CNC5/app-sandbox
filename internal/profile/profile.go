@@ -17,7 +17,7 @@ import (
 	"slices"
 	"strings"
 
-	"claude-sandbox/internal/msg"
+	"app-sandbox/internal/msg"
 )
 
 type Kind int

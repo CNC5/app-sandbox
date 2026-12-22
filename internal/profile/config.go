@@ -8,7 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	"claude-sandbox/internal/seal"
+	"app-sandbox/internal/seal"
 )
 
 // Config is a profile's network settings, from $CONFIG_DIR/profiles/<name>.conf. It is shared by

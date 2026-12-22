@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"claude-sandbox/internal/seal"
+	"app-sandbox/internal/seal"
 )
 
 func TestBinding(t *testing.T) {
@@ -48,12 +48,12 @@ func TestPrepare(t *testing.T) {
 	if got := s.Describe(); got != "~/.claude/ ~/.claude.json" {
 		t.Errorf("Describe = %q", got)
 	}
-	m, err := s.Prepare("default", "/home/claude")
+	m, err := s.Prepare("default", "/home/sandbox")
 	if err != nil {
 		t.Fatal(err)
 	}
 	d := s.Dir("default")
-	want := []string{"-v", d + "/.claude:/home/claude/.claude", "-v", d + "/.claude.json:/home/claude/.claude.json"}
+	want := []string{"-v", d + "/.claude:/home/sandbox/.claude", "-v", d + "/.claude.json:/home/sandbox/.claude.json"}
 	if !slices.Equal(m, want) {
 		t.Errorf("mounts = %q", m)
 	}
@@ -65,7 +65,7 @@ func TestPrepare(t *testing.T) {
 	}
 	os.Remove(filepath.Join(d, ".claude.json"))
 	os.Mkdir(filepath.Join(d, ".claude.json"), 0o700)
-	if _, err := s.Prepare("default", "/home/claude"); err == nil {
+	if _, err := s.Prepare("default", "/home/sandbox"); err == nil {
 		t.Error("directory in place of a file entry accepted")
 	}
 }

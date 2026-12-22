@@ -2,7 +2,7 @@
 #
 # Build with the calling user's ids so files written into bind-mounted projects
 # stay owned by that user on the host:
-#   docker build --build-arg UID=$(id -u) --build-arg GID=$(id -g) -t claude-sandbox:latest .
+#   docker build --build-arg UID=$(id -u) --build-arg GID=$(id -g) -t app-sandbox-claude-code:latest .
 # The `sandbox` launcher does this for you.
 
 ARG GO_VERSION=1.27.1
@@ -230,10 +230,10 @@ RUN set -eux; \
       '[engine]' \
       'cgroup_manager = "cgroupfs"' \
       'events_logger = "file"' \
-      > /etc/containers/containers.conf.d/50-claude-sandbox.conf; \
+      > /etc/containers/containers.conf.d/50-app-sandbox.conf; \
     printf '%s\n' \
       'unqualified-search-registries = ["docker.io"]' \
-      > /etc/containers/registries.conf.d/50-claude-sandbox.conf
+      > /etc/containers/registries.conf.d/50-app-sandbox.conf
 
 ENV BUILDAH_ISOLATION=chroot
 
@@ -278,26 +278,26 @@ RUN set -eux; \
 # --- status line -----------------------------------------------------------
 # Shows the launch configuration (--git, --git-ro, --containers, ...) under the
 # prompt. The launcher enables it per run with `claude --settings`.
-COPY --from=helpers /out/claude-sandbox-statusline /usr/local/bin/claude-sandbox-statusline
+COPY --from=helpers /out/app-sandbox-statusline /usr/local/bin/app-sandbox-statusline
 RUN set -eux; \
-    echo '{}' | CLAUDE_SANDBOX_FLAGS='git-ro containers' claude-sandbox-statusline
+    echo '{}' | APP_SANDBOX_FLAGS='git-ro containers' app-sandbox-statusline
 
 # --- user ------------------------------------------------------------------
 RUN set -eux; \
-    if ! getent group "${GID}" >/dev/null; then groupadd -g "${GID}" claude; fi; \
+    if ! getent group "${GID}" >/dev/null; then groupadd -g "${GID}" sandbox; fi; \
     if ! getent passwd "${UID}" >/dev/null; then \
-      useradd -m -u "${UID}" -g "${GID}" -s /bin/bash claude; \
+      useradd -m -u "${UID}" -g "${GID}" -s /bin/bash sandbox; \
     fi; \
     home="$(getent passwd "${UID}" | cut -d: -f6)"; \
-    if [ "${home}" != /home/claude ]; then \
-      mkdir -p /home/claude && chown "${UID}:${GID}" /home/claude; \
-      usermod -d /home/claude "$(getent passwd "${UID}" | cut -d: -f1)"; \
+    if [ "${home}" != /home/sandbox ]; then \
+      mkdir -p /home/sandbox && chown "${UID}:${GID}" /home/sandbox; \
+      usermod -d /home/sandbox "$(getent passwd "${UID}" | cut -d: -f1)"; \
     fi; \
-    mkdir -p /projects /home/claude/.npm-global /home/claude/go /home/claude/.gem \
-             /home/claude/.cache /home/claude/.config /home/claude/.local/bin \
-             /home/claude/.local/share/containers /home/claude/.ssh; \
-    chown -R "${UID}:${GID}" /projects /home/claude; \
-    chmod 0700 /home/claude/.ssh
+    mkdir -p /projects /home/sandbox/.npm-global /home/sandbox/go /home/sandbox/.gem \
+             /home/sandbox/.cache /home/sandbox/.config /home/sandbox/.local/bin \
+             /home/sandbox/.local/share/containers /home/sandbox/.ssh; \
+    chown -R "${UID}:${GID}" /projects /home/sandbox; \
+    chmod 0700 /home/sandbox/.ssh
 
 # 65536 subordinate ids for buildah/podman, so an image's own users (_apt,
 # nobody, ...) have somewhere to map. The range must not contain the user's own
@@ -311,24 +311,24 @@ RUN set -eux; \
     echo "$(getent passwd "${UID}" | cut -d: -f1):${sub}:65536" > /etc/subgid; \
     install -d -m 0700 -o "${UID}" -g "${GID}" "/run/user/${UID}"
 
-ENV HOME=/home/claude \
+ENV HOME=/home/sandbox \
     LANG=C.UTF-8 \
     LC_ALL=C.UTF-8 \
     DISABLE_AUTOUPDATER=1 \
-    NPM_CONFIG_PREFIX=/home/claude/.npm-global \
-    GOPATH=/home/claude/go \
-    GEM_HOME=/home/claude/.gem \
+    NPM_CONFIG_PREFIX=/home/sandbox/.npm-global \
+    GOPATH=/home/sandbox/go \
+    GEM_HOME=/home/sandbox/.gem \
     XDG_RUNTIME_DIR=/run/user/${UID} \
-    PATH=/home/claude/.local/bin:/home/claude/.npm-global/bin:/home/claude/go/bin:/home/claude/.gem/bin:/usr/local/go/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
+    PATH=/home/sandbox/.local/bin:/home/sandbox/.npm-global/bin:/home/sandbox/go/bin:/home/sandbox/.gem/bin:/usr/local/go/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
 
 # Login shells (`--shell`, `bash -lc`) source /etc/profile, which overwrites PATH
 # with Debian's default and would drop Go, npm-global and gem from it.
 RUN printf '%s\n' \
-      'for d in /home/claude/.local/bin /home/claude/.npm-global/bin /home/claude/go/bin /home/claude/.gem/bin /usr/local/go/bin; do' \
+      'for d in /home/sandbox/.local/bin /home/sandbox/.npm-global/bin /home/sandbox/go/bin /home/sandbox/.gem/bin /usr/local/go/bin; do' \
       '  case ":$PATH:" in *":$d:"*) ;; *) PATH="$d:$PATH" ;; esac' \
       'done' \
       'export PATH' \
-      > /etc/profile.d/10-claude-sandbox.sh
+      > /etc/profile.d/10-app-sandbox.sh
 
 # Read by the launcher to detect a uid/gid mismatch between image and caller.
 LABEL sandbox.uid="${UID}" \

@@ -5,8 +5,8 @@ import (
 	"strings"
 	"testing"
 
-	"claude-sandbox/internal/profile"
-	"claude-sandbox/internal/seal"
+	"app-sandbox/internal/profile"
+	"app-sandbox/internal/seal"
 )
 
 func TestValidName(t *testing.T) {

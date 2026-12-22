@@ -17,12 +17,12 @@ import (
 	"strings"
 	"sync"
 
-	"claude-sandbox/internal/docker"
-	"claude-sandbox/internal/profile"
+	"app-sandbox/internal/docker"
+	"app-sandbox/internal/profile"
 )
 
 const (
-	ContainerHome = "/home/claude"
+	ContainerHome = "/home/sandbox"
 	ProjectRoot   = "/projects"
 )
 
@@ -62,7 +62,7 @@ func (e ExitError) Error() string { return "exit status " + itoa(e.Code) }
 type Core struct {
 	App       string // the app's name
 	AppDir    string // apps/<name>, unpacked from the binary
-	StateRoot string // $XDG_DATA_HOME/claude-sandbox
+	StateRoot string // $XDG_DATA_HOME/app-sandbox
 
 	Image             string
 	Net               string
@@ -103,7 +103,7 @@ type Run struct {
 	Mounts   []string // -v ... flags
 	AutoEnv  []string // launcher-derived -e flags; emitted before the user's
 	Security []string
-	Tags     []string // CLAUDE_SANDBOX_FLAGS, for the status line
+	Tags     []string // APP_SANDBOX_FLAGS, for the status line
 	Cmd      []string
 	Name     string // container name: sandbox-<app>-<Name>-<pid>
 	Workdir  string
@@ -175,17 +175,17 @@ func orDefault(s, d string) string {
 	return s
 }
 
-// StateRoot is $XDG_DATA_HOME/claude-sandbox.
+// StateRoot is $XDG_DATA_HOME/app-sandbox.
 func StateRoot() string {
-	return filepath.Join(envOr("XDG_DATA_HOME", filepath.Join(os.Getenv("HOME"), ".local", "share")), "claude-sandbox")
+	return filepath.Join(envOr("XDG_DATA_HOME", filepath.Join(os.Getenv("HOME"), ".local", "share")), "app-sandbox")
 }
 
-// CacheDir is $XDG_CACHE_HOME/claude-sandbox.
+// CacheDir is $XDG_CACHE_HOME/app-sandbox.
 func CacheDir() string {
-	return filepath.Join(envOr("XDG_CACHE_HOME", filepath.Join(os.Getenv("HOME"), ".cache")), "claude-sandbox")
+	return filepath.Join(envOr("XDG_CACHE_HOME", filepath.Join(os.Getenv("HOME"), ".cache")), "app-sandbox")
 }
 
-// ConfigDir is $XDG_CONFIG_HOME/claude-sandbox.
+// ConfigDir is $XDG_CONFIG_HOME/app-sandbox.
 func ConfigDir() string {
-	return filepath.Join(envOr("XDG_CONFIG_HOME", filepath.Join(os.Getenv("HOME"), ".config")), "claude-sandbox")
+	return filepath.Join(envOr("XDG_CONFIG_HOME", filepath.Join(os.Getenv("HOME"), ".config")), "app-sandbox")
 }

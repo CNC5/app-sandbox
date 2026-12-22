@@ -1,4 +1,4 @@
-module claude-sandbox
+module app-sandbox
 
 go 1.27
 

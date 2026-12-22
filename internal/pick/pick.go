@@ -11,9 +11,9 @@ import (
 
 	"github.com/charmbracelet/huh"
 
-	"claude-sandbox/internal/ids"
-	"claude-sandbox/internal/profile"
-	"claude-sandbox/internal/seal"
+	"app-sandbox/internal/ids"
+	"app-sandbox/internal/profile"
+	"app-sandbox/internal/seal"
 )
 
 // ErrInterrupted is Ctrl-C or Esc at a question.

@@ -2,7 +2,7 @@
 //
 // The seal is mandatory here (see Validate): there is no --no-ip-check, --no-bridge or --net. The
 // display is the host's Wayland compositor; the Firefox profile is the sandbox profile's profile/
-// entry, mounted at /home/claude/profile. One container per profile.
+// entry, mounted at /home/sandbox/profile. One container per profile.
 package firefox
 
 import (
@@ -15,9 +15,9 @@ import (
 	"strconv"
 	"syscall"
 
-	"claude-sandbox/internal/launcher"
-	"claude-sandbox/internal/msg"
-	"claude-sandbox/internal/profile"
+	"app-sandbox/internal/launcher"
+	"app-sandbox/internal/msg"
+	"app-sandbox/internal/profile"
 )
 
 const home = launcher.ContainerHome
@@ -31,10 +31,10 @@ type App struct {
 func New() launcher.App { return &App{} }
 
 func (a *App) DefaultImage() string {
-	if v := os.Getenv("CLAUDE_SANDBOX_FIREFOX_IMAGE"); v != "" {
+	if v := os.Getenv("APP_SANDBOX_FIREFOX_IMAGE"); v != "" {
 		return v
 	}
-	return "claude-sandbox-firefox:latest"
+	return "app-sandbox-firefox:latest"
 }
 
 func (a *App) Profile() []profile.Entry { return []profile.Entry{{Kind: profile.Dir, Rel: "profile"}} }
@@ -42,7 +42,7 @@ func (a *App) Exclusive() bool          { return true }
 
 // BuildArgs: 0 builds the image without Microsoft's core fonts (see the Dockerfile).
 func (a *App) BuildArgs() []string {
-	v := os.Getenv("CLAUDE_SANDBOX_MSCOREFONTS")
+	v := os.Getenv("APP_SANDBOX_MSCOREFONTS")
 	if v == "" {
 		v = "1"
 	}
@@ -77,8 +77,8 @@ The display is the host's Wayland compositor ($WAYLAND_DISPLAY): a client of it 
 influence other windows to the extent your compositor allows. Everything after -- goes to firefox.
 
 Environment:
-  CLAUDE_SANDBOX_FIREFOX_IMAGE (default: %s)
-  CLAUDE_SANDBOX_MSCOREFONTS (build: 1 downloads Microsoft's core fonts under their EULA, 0 skips)
+  APP_SANDBOX_FIREFOX_IMAGE (default: %s)
+  APP_SANDBOX_MSCOREFONTS (build: 1 downloads Microsoft's core fonts under their EULA, 0 skips)
 %s`, msg.Prog, c.CoreOptions(), c.Image, c.CoreEnv())
 }
 

@@ -1,3 +1,3 @@
-module claude-sandbox/helpers
+module app-sandbox/helpers
 
 go 1.27

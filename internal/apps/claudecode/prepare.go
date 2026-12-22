@@ -9,9 +9,9 @@ import (
 	"regexp"
 	"strings"
 
-	"claude-sandbox/internal/ids"
-	"claude-sandbox/internal/launcher"
-	"claude-sandbox/internal/msg"
+	"app-sandbox/internal/ids"
+	"app-sandbox/internal/launcher"
+	"app-sandbox/internal/msg"
 )
 
 // Prepare clones the instance, mounts the project, decides what git and ssh credentials the
@@ -70,7 +70,7 @@ func (a *App) Prepare(c *launcher.Core, r *launcher.Run) error {
 		r.Security = append(r.Security, "--cap-drop", "ALL", "--security-opt", "no-new-privileges")
 	}
 
-	// What the session can reach, for claude-sandbox-statusline. Tags describe what was
+	// What the session can reach, for app-sandbox-statusline. Tags describe what was
 	// forwarded, not what was asked for: --git with a dead agent socket but a netrc can only do
 	// what the netrc allows, so it reads git-ro.
 	if agentForwarded {
@@ -109,7 +109,7 @@ func (a *App) Prepare(c *launcher.Core, r *launcher.Run) error {
 	} else {
 		// --settings rather than the mounted ~/.claude/settings.json, which the host's own claude
 		// reads too. The script runs a statusLine of yours after its own.
-		r.Cmd = []string{"claude", "--settings", `{"statusLine":{"type":"command","command":"claude-sandbox-statusline"}}`}
+		r.Cmd = []string{"claude", "--settings", `{"statusLine":{"type":"command","command":"app-sandbox-statusline"}}`}
 		if a.yolo {
 			r.Cmd = append(r.Cmd, "--dangerously-skip-permissions")
 		}
@@ -353,7 +353,7 @@ func (a *App) credentials(r *launcher.Run, projectSrc string) (netrcPath string,
 		if !exists(netrcPath) {
 			return "", false, fmt.Errorf(`--git-ro: no netrc at %s. Create it with a token you scoped to reads on the forge:
     machine github.com login x-access-token password <read-only token>
-  then chmod 600 it. Elsewhere is fine too: --git-ro=FILE, or $CLAUDE_SANDBOX_NETRC.`, netrcPath)
+  then chmod 600 it. Elsewhere is fine too: --git-ro=FILE, or $APP_SANDBOX_NETRC.`, netrcPath)
 		}
 	} else if def := launcher.ExpandTilde(a.netrcFile); a.forwardAgent && exists(def) {
 		flag = "--git"

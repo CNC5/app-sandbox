@@ -1,12 +1,17 @@
-# claude-sandbox
+# app-sandbox
 
-Run Claude Code inside a throwaway Docker container, without it feeling like one.
+Run an app inside a throwaway, sealed Docker container, without it feeling like one. The apps are
+[`claude-code`](#usage) (Claude Code, the one most of this README is about) and
+[`firefox`](#other-apps-sandbox-app); every app shares the same seal: a host bridge, an exit-IP
+allowlist checked before start, a profile bound to its exit city, your uid:gid and no capabilities.
+
+For `claude-code`:
 
 - The current directory is mounted at `/projects/<name>` and becomes the working directory.
 - The container runs as **your** uid:gid, so files Claude writes stay owned by you — no root-squashed
   permissions to clean up afterwards.
 - Containers are `--rm` and store nothing. All state lives in a [profile](#profiles): a Claude Code
-  config of the sandbox's own, `~/.local/share/claude-sandbox/profiles/claude-code/default/`, which
+  config of the sandbox's own, `~/.local/share/app-sandbox/profiles/claude-code/default/`, which
   is bind-mounted in — so `sandbox claude-code --resume` works across containers, and you log in
   once rather than every run.
   The host's `~/.claude` is never mounted (see [Caveats](#caveats)).
@@ -21,12 +26,12 @@ Run Claude Code inside a throwaway Docker container, without it feeling like one
 The launcher is a Go program (Go 1.27 or later, no dependencies beyond the standard library). `make`
 builds a statically linked binary with `apps/` (each app's `Dockerfile` and files) embedded in it, so
 it is portable: copy it anywhere. At run time it unpacks the apps to
-`~/.cache/claude-sandbox/apps/<version>/`, and replaces older versions there.
+`~/.cache/app-sandbox/apps/<version>/`, and replaces older versions there.
 
 ```sh
-git clone <this repo> ~/Documents/code/claude-sandbox   # or just have the directory
-make -C ~/Documents/code/claude-sandbox                 # builds ./app-sandbox
-install ~/Documents/code/claude-sandbox/app-sandbox ~/.local/bin/sandbox
+git clone <this repo> ~/Documents/code/app-sandbox   # or just have the directory
+make -C ~/Documents/code/app-sandbox                 # builds ./app-sandbox
+install ~/Documents/code/app-sandbox/app-sandbox ~/.local/bin/sandbox
 ```
 
 Run `make` again after pulling changes, including changes under `apps/`, which only reach the
@@ -39,6 +44,29 @@ You can also build it explicitly:
 ```sh
 sandbox claude-code --build --no-run
 ```
+
+## Upgrading from claude-sandbox
+
+This launcher used to be `claude-sandbox`. Every generic name changed to `app-sandbox`, with no
+fallback to the old ones, so carry your state over by hand once:
+
+```sh
+mv ~/.local/share/claude-sandbox ~/.local/share/app-sandbox     # profiles, bindings, instances
+mv ~/.config/claude-sandbox ~/.config/app-sandbox               # profile configs, allowlist, netrc
+rm -rf ~/.cache/claude-sandbox                                  # unpacked apps, recreated on demand
+docker network rm claude-sandbox-br-sandbox                     # one per bridge you used
+sandbox claude-code --build --no-run                            # the image user and home changed
+sandbox firefox --build --no-run
+docker rmi claude-sandbox:latest claude-sandbox-firefox:latest  # optional
+```
+
+- Environment variables: `CLAUDE_SANDBOX_*` is now `APP_SANDBOX_*`, except `CLAUDE_SANDBOX_IMAGE`,
+  which is `APP_SANDBOX_CLAUDE_CODE_IMAGE`.
+- Images are `app-sandbox-claude-code:latest` and `app-sandbox-firefox:latest`, docker networks
+  `app-sandbox-<bridge>`, and the container user is `sandbox` with home `/home/sandbox`. Docker
+  allows one network per bridge, so the old network has to go before the new one can be created;
+  the launcher says so if you forget.
+- The status line helper is `app-sandbox-statusline` and reads `$APP_SANDBOX_FLAGS`.
 
 ## Usage
 
@@ -79,10 +107,10 @@ flag works. Use `--` to stop launcher parsing explicitly.
 | `--shell` | Start `bash -l` instead of `claude`. |
 | `-e, --env VAR[=VALUE]` | Pass an environment variable through. Repeatable. |
 | `--net MODE` | Docker network mode (`none` for an offline container). Replaces the host bridge below. |
-| `--bridge NAME` | Host bridge interface to attach to (default `br-sandbox`, `CLAUDE_SANDBOX_BRIDGE`). The launcher creates a non-masquerading docker network on it if missing, adopting the bridge's own IPv4 subnet (if it has several addresses, `CLAUDE_SANDBOX_BRIDGE_IP_RANGE` or the override picks one; override: `CLAUDE_SANDBOX_BRIDGE_SUBNET`) with the bridge address as gateway (a [profile](#per-profile-network) can name its own bridge and these settings), sets `gateway_mode_ipv4=routed` (`CLAUDE_SANDBOX_BRIDGE_GATEWAY_MODE`; without it docker drops replies routed in from the egress), and refuses an existing network whose subnet or mode differs; the bridge is expected to route to an egress interface itself. On by default. |
+| `--bridge NAME` | Host bridge interface to attach to (default `br-sandbox`, `APP_SANDBOX_BRIDGE`). The launcher creates a non-masquerading docker network on it if missing, adopting the bridge's own IPv4 subnet (if it has several addresses, `APP_SANDBOX_BRIDGE_IP_RANGE` or the override picks one; override: `APP_SANDBOX_BRIDGE_SUBNET`) with the bridge address as gateway (a [profile](#per-profile-network) can name its own bridge and these settings), sets `gateway_mode_ipv4=routed` (`APP_SANDBOX_BRIDGE_GATEWAY_MODE`; without it docker drops replies routed in from the egress), and refuses an existing network whose subnet or mode differs; the bridge is expected to route to an egress interface itself. On by default. |
 | `--no-bridge` | Use docker's own default bridge network instead. |
-| `--no-ip-check` | Skip the exit-IP check. By default the launcher asks `ip-api.com` from a throwaway container on the sandbox network and refuses to start unless the exit IP is in the allowlist and geolocates to the city listed for it (`CLAUDE_SANDBOX_ALLOWED_IPS`, comma separated `ip=city`, else the profile's `allow` entries, else `~/.config/claude-sandbox/allowed-ips`, one `ip=city` per line, IP or IPv4 CIDR; fails closed if empty). A mismatch prints the actual city. On success `TZ` is set to the exit city's timezone; a missing or unknown zone also refuses to start. Skipped under `--net none`. |
-| `--image TAG` | Image to use (default `claude-sandbox:latest`). |
+| `--no-ip-check` | Skip the exit-IP check. By default the launcher asks `ip-api.com` from a throwaway container on the sandbox network and refuses to start unless the exit IP is in the allowlist and geolocates to the city listed for it (`APP_SANDBOX_ALLOWED_IPS`, comma separated `ip=city`, else the profile's `allow` entries, else `~/.config/app-sandbox/allowed-ips`, one `ip=city` per line, IP or IPv4 CIDR; fails closed if empty). A mismatch prints the actual city. On success `TZ` is set to the exit city's timezone; a missing or unknown zone also refuses to start. Skipped under `--net none`. |
+| `--image TAG` | Image to use (default `app-sandbox-claude-code:latest`). |
 | `--build` | (Re)build the image first — this is how you update Claude Code. |
 | `--no-run` | With `--build`: build only. |
 | `--docker-arg ARG` | Extra raw `docker run` argument. Repeatable. |
@@ -100,10 +128,10 @@ Repo instances:
 | `--rm-instance ID` | Delete an instance and exit. Refuses to drop uncommitted or unpushed work unless `--force`. |
 | `--force` | With `--rm-instance`: delete anyway. |
 
-Also read from the environment: `CLAUDE_SANDBOX_IMAGE`, `CLAUDE_SANDBOX_NET`,
-`CLAUDE_SANDBOX_PROFILE`, `CLAUDE_SANDBOX_INSTANCE_ROOT`,
-`CLAUDE_SANDBOX_NETRC`, `CLAUDE_SANDBOX_BRIDGE`, `CLAUDE_SANDBOX_BRIDGE_SUBNET`,
-`CLAUDE_SANDBOX_BRIDGE_IP_RANGE`, `CLAUDE_SANDBOX_BRIDGE_GATEWAY_MODE`, `CLAUDE_SANDBOX_ALLOWED_IPS`, `CLAUDE_SANDBOX_ALLOWED_IPS_FILE`.
+Also read from the environment: `APP_SANDBOX_CLAUDE_CODE_IMAGE`, `APP_SANDBOX_NET`,
+`APP_SANDBOX_PROFILE`, `APP_SANDBOX_INSTANCE_ROOT`,
+`APP_SANDBOX_NETRC`, `APP_SANDBOX_BRIDGE`, `APP_SANDBOX_BRIDGE_SUBNET`,
+`APP_SANDBOX_BRIDGE_IP_RANGE`, `APP_SANDBOX_BRIDGE_GATEWAY_MODE`, `APP_SANDBOX_ALLOWED_IPS`, `APP_SANDBOX_ALLOWED_IPS_FILE`.
 Each of them wins over the profile's [config](#per-profile-network); a flag wins over each of them.
 
 ### Mounting extra directories
@@ -137,7 +165,7 @@ the launcher's own host git (`--pull`, `--list-instances`, `--rm-instance`) igno
 
 ```sh
 sandbox claude-code fix-42                       # works, commits, cannot push
-cd ~/.local/share/claude-sandbox/instances/fix-42
+cd ~/.local/share/app-sandbox/instances/fix-42
 git log -p origin/main..                    # read what it did
 git push
 ```
@@ -165,9 +193,9 @@ The split does exist one layer down, at the credential. `--git-ro` forwards a ne
 whose scope *on the forge* is read-only:
 
 ```sh
-mkdir -p ~/.config/claude-sandbox
-install -m 600 /dev/null ~/.config/claude-sandbox/netrc
-cat >> ~/.config/claude-sandbox/netrc <<'EOF'
+mkdir -p ~/.config/app-sandbox
+install -m 600 /dev/null ~/.config/app-sandbox/netrc
+cat >> ~/.config/app-sandbox/netrc <<'EOF'
 machine github.com login x-access-token password github_pat_...
 EOF
 
@@ -178,7 +206,7 @@ On GitHub that means a fine-grained PAT with **Contents: Read-only**, or a GitHu
 token with the same permission. A classic PAT is not an option: its `repo` scope carries write and
 there is no read-only equivalent. Other forges have their own — a GitLab project access token with
 `read_repository`, a Gitea or Forgejo token scoped to `read:repository`. Anything your forge scopes
-to reads will do. Use `--git-ro=FILE` or `$CLAUDE_SANDBOX_NETRC` to keep the file elsewhere — it
+to reads will do. Use `--git-ro=FILE` or `$APP_SANDBOX_NETRC` to keep the file elsewhere — it
 must be mode `600`, because it is a bearer token in cleartext.
 
 Read-only *deploy* keys are the other shape of this, but they are SSH and so do not belong in a
@@ -230,8 +258,8 @@ build failure:
 go env -w GOPRIVATE='github.com/acme/*'     # on the host, once
 ```
 
-`--git` forwards that netrc too, when it exists at the default location (`$CLAUDE_SANDBOX_NETRC`
-or `~/.config/claude-sandbox/netrc`), so https remotes and private Go and uv dependencies keep
+`--git` forwards that netrc too, when it exists at the default location (`$APP_SANDBOX_NETRC`
+or `~/.config/app-sandbox/netrc`), so https remotes and private Go and uv dependencies keep
 working alongside the ssh agent. It goes through the same checks — a netrc that is malformed or not
 mode `600` stops the run — and with none there `--git` simply forwards the agent alone.
 
@@ -251,8 +279,8 @@ sandbox claude-code git@github.com:me/app.git            # -> /projects/app
 sandbox claude-code git@github.com:me/app.git fix-42     # same repo, a second instance
 ```
 
-The clone lands in `~/.local/share/claude-sandbox/instances/<id>`
-(`$CLAUDE_SANDBOX_INSTANCE_ROOT`, or `$XDG_DATA_HOME/claude-sandbox/instances`) and is mounted at
+The clone lands in `~/.local/share/app-sandbox/instances/<id>`
+(`$APP_SANDBOX_INSTANCE_ROOT`, or `$XDG_DATA_HOME/app-sandbox/instances`) and is mounted at
 `/projects/<id>`. `$PWD` is **not** mounted in this mode — the clone is the project, so it does not
 matter where you launched from. Add the current directory back with `-m .` if you want it.
 
@@ -303,7 +331,7 @@ History is per profile: `--profile work` has its own sessions, login and prompt 
 Sessions from the host's `~/.claude/projects/`, or from the pre-profile sandbox config
 (`~/.local/share/claude-sandbox/claude/projects/`, which is no longer read), can be carried over by
 copying the `-projects-*` directories into
-`~/.local/share/claude-sandbox/profiles/claude-code/<profile>/.claude/projects/`.
+`~/.local/share/app-sandbox/profiles/claude-code/<profile>/.claude/projects/`.
 
 **The mount name is the project identity, not the host path.** Two different host directories with
 the same basename share session history. Pass `-w othername` (or `-m dir:othername`) when you want
@@ -348,7 +376,7 @@ unit — `sandbox claude-code --build` pulls the current release.
   `connection: local` hosts and nothing else. `--git` forwards the agent for both at once — there is
   no giving it to `ansible-playbook` while withholding it from `git push`. Inventories need real
   hostnames either way, since `~/.ssh/config` is not mounted and its aliases do not resolve in here.
-- `~/.config/claude-sandbox/netrc` is mounted read-only at `~/.netrc`, but only under `--git-ro`, or
+- `~/.config/app-sandbox/netrc` is mounted read-only at `~/.netrc`, but only under `--git-ro`, or
   under `--git` when it exists.
   git, Go and uv all read it there. `GOPRIVATE`/`GONOPROXY`/`GONOSUMDB` are resolved with host `go env`
   and forwarded alongside it — see [Reads without writes](#reads-without-writes).
@@ -379,7 +407,7 @@ unit — `sandbox claude-code --build` pulls the current release.
 ## Profiles
 
 Every app keeps its persistent config in a named profile, `--profile NAME` (default `default`, or
-`$CLAUDE_SANDBOX_PROFILE`). A profile is a directory holding the config entries the app declares
+`$APP_SANDBOX_PROFILE`). A profile is a directory holding the config entries the app declares
 (its `Profile()`), each bind-mounted read-write at the same path under the container's home:
 
 | App | Entries |
@@ -391,9 +419,9 @@ A profile *name* is shared by every app: `work` is one network identity, whose b
 exits and bound city apply to `claude-code` and `firefox` alike, while each app keeps its own data.
 
 ```
-~/.local/share/claude-sandbox/profiles/<app>/<name>/   # the entries; created mode 700 on first use
-~/.local/share/claude-sandbox/bindings/<name>.city     # the exit city it is bound to, for every app
-~/.config/claude-sandbox/profiles/<name>.conf          # its bridge and allowed exits (optional)
+~/.local/share/app-sandbox/profiles/<app>/<name>/   # the entries; created mode 700 on first use
+~/.local/share/app-sandbox/bindings/<name>.city     # the exit city it is bound to, for every app
+~/.config/app-sandbox/profiles/<name>.conf          # its bridge and allowed exits (optional)
 ```
 
 ```sh
@@ -403,7 +431,7 @@ sandbox --list-profiles                     # every name: bridge, bound city, ap
 sandbox firefox --profile work --rebind     # accept the current exit city
 ```
 
-Started on a terminal with neither `--profile` nor `$CLAUDE_SANDBOX_PROFILE`, any app asks which
+Started on a terminal with neither `--profile` nor `$APP_SANDBOX_PROFILE`, any app asks which
 profile to use, inline (no full-screen takeover; each answer collapses to one line):
 
 ```
@@ -414,7 +442,7 @@ The list shows every name with its bridge, bound city and apps, `default` presel
 `+ new profile…` last, which asks for the name, the bridge (the host's bridges are discovered;
 the default writes no key, `Other…` takes any interface name), the subnet when that bridge has
 several, and the allowed exits, then offers to write
-`~/.config/claude-sandbox/profiles/<name>.conf` (mode 600, never over an existing one). Ctrl-C ends
+`~/.config/app-sandbox/profiles/<name>.conf` (mode 600, never over an existing one). Ctrl-C ends
 with status 130. Without a terminal (pipes, scripts) nothing is asked and `default` is used.
 
 The allowed exits are typed (`ip=city`, comma separated), left to the allowed-ips file, or, for a
@@ -441,23 +469,23 @@ free endpoint's limit), and the set it found is filled in for you to edit and co
 ### Per-profile network
 
 So that `--profile` is the only argument a run needs, a profile can carry its own bridge and
-allowlist in `~/.config/claude-sandbox/profiles/<name>.conf`:
+allowlist in `~/.config/app-sandbox/profiles/<name>.conf`:
 
 ```
-# ~/.config/claude-sandbox/profiles/work.conf
+# ~/.config/app-sandbox/profiles/work.conf
 bridge = br-nyc                     # like --bridge
-bridge-subnet = 10.20.0.0/24        # like CLAUDE_SANDBOX_BRIDGE_SUBNET (optional)
-bridge-ip-range = 10.20.0.128/25    # like CLAUDE_SANDBOX_BRIDGE_IP_RANGE (optional)
-bridge-gateway-mode = routed        # like CLAUDE_SANDBOX_BRIDGE_GATEWAY_MODE; empty = docker's default
+bridge-subnet = 10.20.0.0/24        # like APP_SANDBOX_BRIDGE_SUBNET (optional)
+bridge-ip-range = 10.20.0.128/25    # like APP_SANDBOX_BRIDGE_IP_RANGE (optional)
+bridge-gateway-mode = routed        # like APP_SANDBOX_BRIDGE_GATEWAY_MODE; empty = docker's default
 allow = 203.0.113.0/24=New York     # repeatable; replaces the global allowlist for this profile
 allow = 198.51.100.7=Newark
 ```
 
 - Precedence, highest first: flags (`--bridge`, `--net`, `--no-bridge`, `--no-ip-check`), then the
-  environment (`CLAUDE_SANDBOX_BRIDGE*`, `CLAUDE_SANDBOX_ALLOWED_IPS`, an explicit
-  `CLAUDE_SANDBOX_ALLOWED_IPS_FILE`, `CLAUDE_SANDBOX_NET`), then this file, then the defaults. The
+  environment (`APP_SANDBOX_BRIDGE*`, `APP_SANDBOX_ALLOWED_IPS`, an explicit
+  `APP_SANDBOX_ALLOWED_IPS_FILE`, `APP_SANDBOX_NET`), then this file, then the defaults. The
   launcher prints what the file set, and marks what was overridden.
-- Each bridge gets its own docker network, `claude-sandbox-<bridge>`, created as described under
+- Each bridge gets its own docker network, `app-sandbox-<bridge>`, created as described under
   `--bridge`.
 - The file is on the host and never mounted, so the sandbox cannot loosen its own seal. For the same
   reason it fails closed: an unknown key, a malformed `allow`, a key given twice or a file writable
@@ -506,7 +534,7 @@ sandbox firefox -- --private-window       # everything after -- goes to firefox
 - **Fonts.** On Debian Firefox cannot tell which distro fonts are standard (`Linux Unknown` in `about:support`),
   so its font-visibility spoofing does nothing and pages see every installed font. The image therefore installs
   Microsoft's core fonts (Arial, Times New Roman, Courier New, Verdana, Georgia, ...) from debian contrib; the
-  build downloads them under Microsoft's EULA, which building accepts for you (`CLAUDE_SANDBOX_MSCOREFONTS=0` at
+  build downloads them under Microsoft's EULA, which building accepts for you (`APP_SANDBOX_MSCOREFONTS=0` at
   `--build` skips them). A real Windows machine also has Segoe UI, Calibri, Consolas and others that are not freely
   licensed and are not fetched: point `--fonts-dir` at fonts from a Windows install you own (tag `fonts:own`).
   Without them the profile is closer to average, not average. Not covered: TCP/IP and TLS/HTTP2 fingerprints,
@@ -532,5 +560,5 @@ sandbox firefox -- --private-window       # everything after -- goes to firefox
   including anything installed with `apt`, `npm -g`, `pip`, `uv tool install`, or `go install`.
   Add it to `apps/claude-code/Dockerfile` if you need it to stick.
 - The image is built for the uid:gid of whoever ran `--build`. On a machine with several users, each
-  needs their own build (`--image claude-sandbox:alice`); the launcher warns when the ids don't match
+  needs their own build (`--image app-sandbox-claude-code:alice`); the launcher warns when the ids don't match
   and keeps going — files stay correctly owned, the container user just has no name.

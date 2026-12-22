@@ -7,8 +7,8 @@ import (
 	"slices"
 	"strings"
 
-	"claude-sandbox/internal/docker"
-	"claude-sandbox/internal/msg"
+	"app-sandbox/internal/docker"
+	"app-sandbox/internal/msg"
 )
 
 // Exit is where the sandbox network leaves to, as ip-api.com sees it.

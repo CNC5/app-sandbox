@@ -2,7 +2,7 @@
 //
 //   - $PWD is mounted at /projects/<name>; that stable in-container path is what makes session
 //     history (and therefore --resume) survive across containers.
-//   - Given a repo URL instead, a persistent clone under $CLAUDE_SANDBOX_INSTANCE_ROOT is mounted
+//   - Given a repo URL instead, a persistent clone under $APP_SANDBOX_INSTANCE_ROOT is mounted
 //     at /projects/<instance-id> and becomes the project. The instance id is the durable handle:
 //     same clone, same session history, new container.
 //   - The container runs as the calling user's uid:gid, so files it writes into mounted projects
@@ -19,10 +19,10 @@ import (
 	"path/filepath"
 	"strings"
 
-	"claude-sandbox/internal/ids"
-	"claude-sandbox/internal/launcher"
-	"claude-sandbox/internal/msg"
-	"claude-sandbox/internal/profile"
+	"app-sandbox/internal/ids"
+	"app-sandbox/internal/launcher"
+	"app-sandbox/internal/msg"
+	"app-sandbox/internal/profile"
 )
 
 const (
@@ -58,7 +58,7 @@ type App struct {
 
 func New() launcher.App {
 	return &App{
-		netrcFile:  envOr("CLAUDE_SANDBOX_NETRC", filepath.Join(launcher.ConfigDir(), "netrc")),
+		netrcFile:  envOr("APP_SANDBOX_NETRC", filepath.Join(launcher.ConfigDir(), "netrc")),
 		positional: true,
 	}
 }
@@ -70,7 +70,9 @@ func envOr(key, def string) string {
 	return def
 }
 
-func (a *App) DefaultImage() string { return envOr("CLAUDE_SANDBOX_IMAGE", "claude-sandbox:latest") }
+func (a *App) DefaultImage() string {
+	return envOr("APP_SANDBOX_CLAUDE_CODE_IMAGE", "app-sandbox-claude-code:latest")
+}
 
 // Profile: a Claude Code config of the sandbox's own, not the host's ~/.claude: that directory and
 // ~/.claude.json name hooks, MCP servers and a statusLine that the host's claude runs, so a
@@ -85,7 +87,7 @@ func (a *App) BuildArgs() []string { return nil }
 // root is the instance root; it depends on the core's state root, so it is resolved on first use.
 func (a *App) root(c *launcher.Core) string {
 	if a.instanceRoot == "" {
-		a.instanceRoot = envOr("CLAUDE_SANDBOX_INSTANCE_ROOT", filepath.Join(c.StateRoot, "instances"))
+		a.instanceRoot = envOr("APP_SANDBOX_INSTANCE_ROOT", filepath.Join(c.StateRoot, "instances"))
 	}
 	return a.instanceRoot
 }
@@ -114,7 +116,7 @@ Sandbox options:
                           The --git-ro netrc is forwarded as well, if present.
       --git-ro[=FILE]     Forward a read-only HTTPS credential instead. FILE is
                           a netrc holding a token you scoped to reads on the
-                          forge (default: $CLAUDE_SANDBOX_NETRC, below). git
+                          forge (default: $APP_SANDBOX_NETRC, below). git
                           fetch, git clone and 'go mod download' then reach
                           private repos, and push is refused by the forge. Not
                           combinable with --git, which can push.
@@ -161,9 +163,9 @@ Positional arguments are only inspected before the first forwarded one, so
 Use -- to stop sandbox option parsing and forward the rest untouched.
 
 Environment:
-  CLAUDE_SANDBOX_IMAGE (default: %[4]s)
-%[5]s  CLAUDE_SANDBOX_INSTANCE_ROOT (default: %[6]s)
-  CLAUDE_SANDBOX_NETRC (default: %[7]s)
+  APP_SANDBOX_CLAUDE_CODE_IMAGE (default: %[4]s)
+%[5]s  APP_SANDBOX_INSTANCE_ROOT (default: %[6]s)
+  APP_SANDBOX_NETRC (default: %[7]s)
 `, p, projectRoot, c.CoreOptions(), c.Image, c.CoreEnv(), a.root(c), a.netrcFile)
 }
 

@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"claude-sandbox/internal/launcher"
+	"app-sandbox/internal/launcher"
 )
 
 func TestIsGitURL(t *testing.T) {
@@ -130,7 +130,7 @@ func TestCheckNetrc(t *testing.T) {
 func TestPositionalArgs(t *testing.T) {
 	root := t.TempDir()
 	os.MkdirAll(filepath.Join(root, "fix-42", ".git"), 0o700)
-	t.Setenv("CLAUDE_SANDBOX_INSTANCE_ROOT", root)
+	t.Setenv("APP_SANDBOX_INSTANCE_ROOT", root)
 	parse := func(args ...string) (*App, []string) {
 		a := New().(*App)
 		c := launcher.NewCore("claude-code", "")

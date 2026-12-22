@@ -1,8 +1,8 @@
-// claude-sandbox-statusline shows how this sandbox was launched in Claude Code's status line.
+// app-sandbox-statusline shows how this sandbox was launched in Claude Code's status line.
 //
 // The launcher's own notes (--git-ro forwarding a netrc, the agent withheld, ...) go to stderr and
 // scroll away the moment the TUI starts, so nothing on screen says what the session can reach. The
-// launcher puts a summary in $CLAUDE_SANDBOX_FLAGS — space-separated tags, worked out from what
+// launcher puts a summary in $APP_SANDBOX_FLAGS — space-separated tags, worked out from what
 // was actually forwarded rather than from the flags typed — and points the status line here with
 // `claude --settings`, which leaves the host's settings.json alone.
 //
@@ -50,7 +50,7 @@ func userCommand(settings []byte) string {
 			Command string `json:"command"`
 		} `json:"statusLine"`
 	}
-	if json.Unmarshal(settings, &s) != nil || strings.Contains(s.StatusLine.Command, "claude-sandbox-statusline") {
+	if json.Unmarshal(settings, &s) != nil || strings.Contains(s.StatusLine.Command, "app-sandbox-statusline") {
 		return ""
 	}
 	return s.StatusLine.Command
@@ -58,7 +58,7 @@ func userCommand(settings []byte) string {
 
 func main() {
 	input, _ := io.ReadAll(os.Stdin)
-	out := render(os.Getenv("CLAUDE_SANDBOX_FLAGS"))
+	out := render(os.Getenv("APP_SANDBOX_FLAGS"))
 	if settings, err := os.ReadFile(os.Getenv("HOME") + "/.claude/settings.json"); err == nil {
 		if cmd := userCommand(settings); cmd != "" {
 			c := exec.Command("sh", "-c", cmd)
