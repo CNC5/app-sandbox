@@ -11,9 +11,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"slices"
-	"strconv"
-	"syscall"
 
 	"app-sandbox/internal/launcher"
 	"app-sandbox/internal/msg"
@@ -121,11 +118,6 @@ func (a *App) Validate(c *launcher.Core) error {
 	return nil
 }
 
-func isSocket(p string) bool {
-	fi, err := os.Stat(p)
-	return err == nil && fi.Mode()&os.ModeSocket != 0
-}
-
 // Prepare wires up Wayland, prefs and devices, and builds the firefox command line.
 func (a *App) Prepare(c *launcher.Core, r *launcher.Run) error {
 	// Prefs are default-branch ones from the image's defaults/pref/, not a user.js in the profile.
@@ -144,60 +136,13 @@ func (a *App) Prepare(c *launcher.Core, r *launcher.Run) error {
 		r.Tag("fonts:own")
 	}
 
-	// --- display ---
-	runtimeDir := os.Getenv("XDG_RUNTIME_DIR")
-	if runtimeDir == "" {
-		runtimeDir = "/run/user/" + strconv.Itoa(c.HostUID)
+	// --- display and devices ---
+	r.Tag("firefox")
+	if err := (launcher.Desktop{GPU: a.useGPU, Audio: a.useAudio}).Prepare(c, r); err != nil {
+		return err
 	}
-	wl := os.Getenv("WAYLAND_DISPLAY")
-	if wl == "" {
-		wl = "wayland-0"
-	}
-	if !filepath.IsAbs(wl) {
-		wl = runtimeDir + "/" + wl
-	}
-	if !isSocket(wl) {
-		return fmt.Errorf("firefox: no Wayland socket at %s — is $WAYLAND_DISPLAY set?", wl)
-	}
-	crun := "/run/user/" + strconv.Itoa(c.HostUID)
-	r.Mount(wl + ":" + crun + "/wayland-0")
-	r.Env("XDG_RUNTIME_DIR=" + crun)
-	r.Env("WAYLAND_DISPLAY=wayland-0")
 	r.Env("MOZ_ENABLE_WAYLAND=1")
-	r.Tag("firefox", "display:wayland")
-
-	// --- devices ---
-	if a.useGPU {
-		if fi, err := os.Stat("/dev/dri"); err != nil || !fi.IsDir() {
-			return errors.New("--gpu: no /dev/dri on this host")
-		}
-		r.Security = append(r.Security, "--device", "/dev/dri")
-		var gids []int
-		ents, _ := filepath.Glob("/dev/dri/*")
-		for _, d := range ents {
-			fi, err := os.Stat(d)
-			if err != nil || fi.Mode()&os.ModeCharDevice == 0 {
-				continue
-			}
-			if st, ok := fi.Sys().(*syscall.Stat_t); ok && !slices.Contains(gids, int(st.Gid)) {
-				gids = append(gids, int(st.Gid))
-			}
-		}
-		slices.Sort(gids)
-		for _, g := range gids {
-			r.Security = append(r.Security, "--group-add", strconv.Itoa(g))
-		}
-		r.Tag("gpu")
-	}
-	if a.useAudio {
-		pa := runtimeDir + "/pulse/native"
-		if !isSocket(pa) {
-			return fmt.Errorf("--audio: no pulse socket at %s", pa)
-		}
-		r.Mount(pa + ":" + crun + "/pulse/native")
-		r.Env("PULSE_SERVER=unix:" + crun + "/pulse/native")
-		r.Tag("audio")
-	}
+	crun := launcher.RuntimeDir(c)
 
 	// --- hardening ---
 	// No capabilities, and the home directory is a tmpfs: only the profile outlives the container.

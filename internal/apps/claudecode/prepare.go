@@ -5,11 +5,9 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"regexp"
 	"strings"
 
-	"app-sandbox/internal/ids"
 	"app-sandbox/internal/launcher"
 	"app-sandbox/internal/msg"
 )
@@ -131,38 +129,6 @@ func oneWord(s string) string {
 	}, s)
 }
 
-// protectGit: a mounted repo is read-write except for .git/config and .git/hooks. Both can name
-// commands, host git runs them — the launcher's own --pull and --list-instances, your push after
-// review — and neither shows up in the diff you review. A file bind mount cannot be renamed over,
-// so `git config` writes (git remote add, push -u) fail in here; do those on the host.
-func protectGit(r *launcher.Run, src, dst string) error {
-	if fi, err := os.Stat(src + "/.git"); err != nil || !fi.IsDir() {
-		return nil
-	}
-	if fi, err := os.Stat(src + "/.git/config"); err == nil && fi.Mode().IsRegular() {
-		r.Mount(src + "/.git/config:" + dst + "/.git/config:ro")
-	}
-	// Create it first: an absent hooks dir would be the sandbox's to create.
-	if err := os.MkdirAll(src+"/.git/hooks", 0o777); err != nil {
-		return err
-	}
-	r.Mount(src + "/.git/hooks:" + dst + "/.git/hooks:ro")
-	return nil
-}
-
-// splitMountSpec splits DIR[:NAME] on the LAST colon, so absolute paths with no name still work.
-func splitMountSpec(spec string) (path, name string) {
-	i := strings.LastIndex(spec, ":")
-	if i < 0 {
-		return spec, ""
-	}
-	p, n := spec[:i], spec[i+1:]
-	if p != "" && n != "" && !strings.Contains(n, "/") {
-		return p, n
-	}
-	return spec, ""
-}
-
 // mountProjects mounts the project — the instance, or $PWD — and every -m directory, and returns
 // the project's host path and claude's --add-dir arguments.
 func (a *App) mountProjects(r *launcher.Run) (projectSrc string, addDirs []string, err error) {
@@ -174,51 +140,16 @@ func (a *App) mountProjects(r *launcher.Run) (projectSrc string, addDirs []strin
 			return "", nil, err
 		}
 		a.workdirName = a.instanceID
-	} else {
-		wd, err := os.Getwd()
-		if err == nil {
-			wd, err = filepath.EvalSymlinks(wd)
-		}
-		if err != nil {
-			return "", nil, err
-		}
-		projectSrc = wd
-		if a.workdirName == "" {
-			a.workdirName = filepath.Base(wd)
-		}
-		a.workdirName = ids.Sanitize(a.workdirName)
-	}
-	used := map[string]string{a.workdirName: projectSrc}
-	r.Mount(projectSrc + ":" + projectRoot + "/" + a.workdirName)
-	if err := protectGit(r, projectSrc, projectRoot+"/"+a.workdirName); err != nil {
+	} else if projectSrc, err = launcher.WorkingDir(); err != nil {
 		return "", nil, err
 	}
-
-	for _, spec := range a.extraMounts {
-		path, name := splitMountSpec(spec)
-		path = launcher.ExpandTilde(path)
-		if _, err := os.Stat(path); err != nil {
-			return "", nil, fmt.Errorf("mount source does not exist: %s", path)
-		}
-		if path, err = launcher.Canonical(path); err != nil {
-			return "", nil, err
-		}
-		if fi, err := os.Stat(path); err != nil || !fi.IsDir() {
-			return "", nil, fmt.Errorf("mount source is not a directory: %s", path)
-		}
-		if name == "" {
-			name = filepath.Base(path)
-		}
-		name = ids.Sanitize(name)
-		if prev, ok := used[name]; ok {
-			return "", nil, fmt.Errorf("mount name '%s' is already used by %s — disambiguate with -m %s:OTHERNAME", name, prev, path)
-		}
-		used[name] = path
-		r.Mount(path + ":" + projectRoot + "/" + name)
-		if err := protectGit(r, path, projectRoot+"/"+name); err != nil {
-			return "", nil, err
-		}
-		addDirs = append(addDirs, "--add-dir", projectRoot+"/"+name)
+	name, dirs, err := launcher.MountProjects(r, projectSrc, a.workdirName, a.extraMounts)
+	if err != nil {
+		return "", nil, err
+	}
+	a.workdirName = name
+	for _, d := range dirs {
+		addDirs = append(addDirs, "--add-dir", d)
 	}
 	return projectSrc, addDirs, nil
 }
