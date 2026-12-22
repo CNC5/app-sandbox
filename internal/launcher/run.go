@@ -397,7 +397,10 @@ func Main(c *Core, app App, args []string) error {
 func (c *Core) runArgv(r *Run, pid int, tty bool) []string {
 	// Always keep stdin attached (so `echo cmd | sandbox claude-code --shell` works), but only
 	// allocate a TTY when we actually have one (so `... -p ... | jq` works too).
-	argv := []string{"docker", "run", "--rm", "--init", "-i"}
+	argv := []string{"docker", "run", "--rm", "-i"}
+	if !r.NoInit {
+		argv = append(argv, "--init")
+	}
 	if tty {
 		argv = append(argv, "-t")
 	}

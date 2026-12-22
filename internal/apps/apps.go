@@ -7,11 +7,13 @@ import (
 
 	"app-sandbox/internal/apps/claudecode"
 	"app-sandbox/internal/apps/firefox"
+	"app-sandbox/internal/apps/hostexec"
 	"app-sandbox/internal/launcher"
 )
 
 var registry = map[string]func() launcher.App{
 	"claude-code": claudecode.New,
+	"exec":        hostexec.New,
 	"firefox":     firefox.New,
 }
 

@@ -108,6 +108,9 @@ type Run struct {
 	Name     string // container name: sandbox-<app>-<Name>-<pid>
 	Workdir  string
 	Announce bool // print the final tags (for apps with no status line)
+	// NoInit drops docker's --init, for an app that brings its own: docker mounts its init at
+	// /sbin/docker-init, which cannot be created under a read-only /usr.
+	NoInit bool
 
 	mu       sync.Mutex
 	cleanups []func()

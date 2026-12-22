@@ -2,7 +2,8 @@
 
 Run an app inside a throwaway, sealed Docker container, without it feeling like one. The apps are
 [`claude-code`](#usage) (Claude Code, the one most of this README is about) and
-[`firefox`](#other-apps-sandbox-app); every app shares the same seal: a host bridge, an exit-IP
+[`firefox`](#firefox), and [`exec`](#any-host-program-sandbox-exec), which runs any host program;
+every app shares the same seal: a host bridge, an exit-IP
 allowlist checked before start, a profile bound to its exit city, your uid:gid and no capabilities.
 
 For `claude-code`:
@@ -414,6 +415,7 @@ Every app keeps its persistent config in a named profile, `--profile NAME` (defa
 |---|---|
 | `claude-code` | `~/.claude/`, `~/.claude.json` (login, settings, plugins, session and prompt history) |
 | `firefox` | `~/profile/` (the Firefox profile) |
+| `exec` | `~/.config/`, `~/.local/share/`, `~/.local/state/` (whatever the program keeps there) |
 
 A profile *name* is shared by every app: `work` is one network identity, whose bridge, allowed
 exits and bound city apply to `claude-code` and `firefox` alike, while each app keeps its own data.
@@ -540,6 +542,40 @@ sandbox firefox -- --private-window       # everything after -- goes to firefox
   Without them the profile is closer to average, not average. Not covered: TCP/IP and TLS/HTTP2 fingerprints,
   the real GPU behind WebGL, Linux-only fonts that remain (DejaVu, Noto, Liberation).
 - One container per profile.
+
+### Any host program: `sandbox exec`
+
+```sh
+sandbox exec --build --no-run                       # once: a small image, the seal's curl and tzdata
+sandbox exec -- python3 script.py                   # $PWD at /projects/<name>, the working directory
+sandbox exec --profile work curl -sI https://example.com
+sandbox exec -m ~/Videos --wayland --gpu --audio mpv /projects/Videos/x.mkv
+sandbox exec --ro ~/.local/share/pipx -- ~/.local/bin/black .
+```
+
+- The program is looked up on your `$PATH` and run **from the host's own `/usr` and `/opt`**, which are
+  mounted read-only at the same paths over a minimal image. It therefore runs against the host's
+  libraries, and so does anything it starts: a script's interpreter, a shell's commands. The image
+  only contributes `/etc/passwd` and `/etc/group` (the container user, `HOME=/home/sandbox`), a static
+  `tini` as init in `/sandbox`, and the curl and tzdata the seal checks with before the host mounts.
+- From the host's `/etc`, only `ld.so.cache`, `ssl`, `ca-certificates`, `pki`, `fonts`, `xdg`,
+  `gtk-3.0`, `mime.types`, `protocols`, `services`, `terminfo`, `alternatives` and `localtime`. Nothing
+  else, so no `/etc/shadow`, ssh config or credentials.
+- It needs a **merged-usr** host, where `/bin`, `/sbin`, `/lib` and `/lib64` are symlinks into `/usr`.
+  On a split-usr host the launcher refuses before docker is touched.
+- **Your home is not mounted.** `~` is a tmpfs; `~/.config`, `~/.local/share` and `~/.local/state` are
+  the profile's, so a program's settings persist per profile and never touch the host's. A program that
+  lives outside `/usr` and `/opt` (`~/.local/bin`, `~/go/bin`) is mounted alone, read-only, with a
+  warning: what it needs from around it (a venv, a toolchain) takes `--ro PATH`, which mounts `PATH`
+  read-only at the same path. One that lives in `$PWD` runs from the project mount.
+- The first argument that is not an option is the program; everything after it is the program's own.
+  `$PATH` in the container is yours, minus directories that are not mounted. `LANG` and `LC_*` are passed
+  through.
+- `-m`, `-w`, `--wayland`, `--gpu` and `--audio` work as in the other apps. Unlike Firefox, `exec` lets you
+  turn off parts of the seal (`--no-ip-check`, `--net none`): it is a general tool.
+- No capabilities, `no-new-privileges`. That also makes the host's setuid binaries (`sudo`, `su`,
+  `ping` on some hosts) unable to gain anything. Docker's default seccomp profile applies, so a program
+  that needs user namespaces (a browser's own sandbox, `bwrap`) does not get them.
 
 ## Caveats
 

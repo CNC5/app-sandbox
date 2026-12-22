@@ -10,11 +10,11 @@ import (
 	"syscall"
 )
 
-// Desktop is what a GUI app gets from the host: its Wayland compositor, and on request the GPU
+// Desktop is what a GUI app gets from the host, each on request: its Wayland compositor, the GPU
 // and the pulse (or pipewire-pulse) socket. Sockets land in the container's own runtime dir,
 // /run/user/<uid>, which the caller backs with a tmpfs (see RuntimeDir).
 type Desktop struct {
-	GPU, Audio bool
+	Wayland, GPU, Audio bool
 }
 
 // RuntimeDir is the container's XDG_RUNTIME_DIR, at the caller's uid like the host's.
@@ -27,23 +27,27 @@ func hostRuntimeDir(c *Core) string {
 	return RuntimeDir(c)
 }
 
-// Prepare mounts the Wayland socket (and the GPU and audio, if asked) and sets the env for them.
+// Prepare mounts what was asked for and sets the env for it.
 func (d Desktop) Prepare(c *Core, r *Run) error {
 	hostRun, crun := hostRuntimeDir(c), RuntimeDir(c)
-	wl := os.Getenv("WAYLAND_DISPLAY")
-	if wl == "" {
-		wl = "wayland-0"
+	if d.Wayland || d.Audio {
+		r.Env("XDG_RUNTIME_DIR=" + crun)
 	}
-	if !filepath.IsAbs(wl) {
-		wl = hostRun + "/" + wl
+	if d.Wayland {
+		wl := os.Getenv("WAYLAND_DISPLAY")
+		if wl == "" {
+			wl = "wayland-0"
+		}
+		if !filepath.IsAbs(wl) {
+			wl = hostRun + "/" + wl
+		}
+		if !IsSocket(wl) {
+			return fmt.Errorf("no Wayland socket at %s — is $WAYLAND_DISPLAY set?", wl)
+		}
+		r.Mount(wl + ":" + crun + "/wayland-0")
+		r.Env("WAYLAND_DISPLAY=wayland-0")
+		r.Tag("display:wayland")
 	}
-	if !IsSocket(wl) {
-		return fmt.Errorf("no Wayland socket at %s — is $WAYLAND_DISPLAY set?", wl)
-	}
-	r.Mount(wl + ":" + crun + "/wayland-0")
-	r.Env("XDG_RUNTIME_DIR=" + crun)
-	r.Env("WAYLAND_DISPLAY=wayland-0")
-	r.Tag("display:wayland")
 
 	if d.GPU {
 		if fi, err := os.Stat("/dev/dri"); err != nil || !fi.IsDir() {

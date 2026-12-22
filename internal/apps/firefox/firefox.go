@@ -138,7 +138,7 @@ func (a *App) Prepare(c *launcher.Core, r *launcher.Run) error {
 
 	// --- display and devices ---
 	r.Tag("firefox")
-	if err := (launcher.Desktop{GPU: a.useGPU, Audio: a.useAudio}).Prepare(c, r); err != nil {
+	if err := (launcher.Desktop{Wayland: true, GPU: a.useGPU, Audio: a.useAudio}).Prepare(c, r); err != nil {
 		return err
 	}
 	r.Env("MOZ_ENABLE_WAYLAND=1")
