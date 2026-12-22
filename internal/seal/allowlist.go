@@ -121,3 +121,6 @@ func Matches(ip, entry string) bool {
 	netn, ok2 := ip4ToInt(netw)
 	return ok1 && ok2 && ipn&mask(bits) == netn&mask(bits)
 }
+
+// String is the entry in ip=city form, as ParseAllowed reads it.
+func (a Allowed) String() string { return a.Match + "=" + a.City }

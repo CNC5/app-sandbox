@@ -15,6 +15,7 @@ import (
 	"claude-sandbox/internal/docker"
 	"claude-sandbox/internal/ids"
 	"claude-sandbox/internal/msg"
+	"claude-sandbox/internal/pick"
 	"claude-sandbox/internal/profile"
 	"claude-sandbox/internal/seal"
 )
@@ -41,6 +42,7 @@ func NewCore(name, appDir string) *Core {
 		AllowedIPs:        os.Getenv("CLAUDE_SANDBOX_ALLOWED_IPS"),
 		AllowedIPsFile:    envOr("CLAUDE_SANDBOX_ALLOWED_IPS_FILE", filepath.Join(ConfigDir(), "allowed-ips")),
 		ProfileName:       envOr("CLAUDE_SANDBOX_PROFILE", "default"),
+		profileGiven:      os.Getenv("CLAUDE_SANDBOX_PROFILE") != "",
 		IPCheck:           true,
 		useBridge:         true,
 		runAfterBuild:     true,
@@ -58,7 +60,29 @@ func NewCore(name, appDir string) *Core {
 // environment, like any flag; the app-level --profile may only repeat it.
 func (c *Core) SetProfile(name string) {
 	c.ProfileName = name
-	c.profileFlag = true
+	c.profileFlag, c.profileGiven = true, true
+}
+
+// pickProfile asks for the profile, on the terminal, and writes the config of a new one.
+func (c *Core) pickProfile() error {
+	rows := profile.Summaries(c.StateRoot, ConfigDir(), c.AllApps)
+	confPath := func(n string) string { return profile.ConfigPath(ConfigDir(), n) }
+	name, cfg, err := pick.Asker{In: os.Stdin, Out: os.Stderr}.Profile(c.App, c.Bridge, rows, confPath)
+	if errors.Is(err, pick.ErrInterrupted) {
+		return ExitError{Code: 130}
+	}
+	if err != nil {
+		return err
+	}
+	if cfg != nil {
+		path, err := profile.WriteConfig(ConfigDir(), name, *cfg)
+		if err != nil {
+			return err
+		}
+		msg.Info("wrote %s", path)
+	}
+	c.ProfileName = name
+	return nil
 }
 
 // resolveNetwork fills in, from the profile's config, every network setting that neither a flag
@@ -146,6 +170,12 @@ func Main(c *Core, app App, args []string) error {
 	if c.listProfiles {
 		c.Profiles.List(os.Stdout)
 		return ErrDone
+	}
+	// No profile on the command line or in the environment: ask, if someone is there to answer.
+	if !c.profileGiven && isTerminal(0) && isTerminal(2) {
+		if err := c.pickProfile(); err != nil {
+			return err
+		}
 	}
 	// Before the name becomes a path under the config dir.
 	if !ids.IsPlausibleID(c.ProfileName) {

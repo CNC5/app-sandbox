@@ -116,10 +116,24 @@ func (s *Store) List(w io.Writer) {
 	}
 }
 
+// Summary is one profile name, across apps: its bridge column, bound city and the apps holding
+// data for it.
+type Summary struct {
+	Name, Bridge, City string
+	Apps               []string
+}
+
 // ListAll prints every profile name, across apps: its bridge, bound city and the apps holding data
 // for it.
 func ListAll(w io.Writer, stateRoot, configDir string, apps []string) {
 	msg.Info("profiles in %s and %s", filepath.Join(stateRoot, "profiles"), filepath.Join(configDir, "profiles"))
+	for _, s := range Summaries(stateRoot, configDir, apps) {
+		fmt.Fprintf(w, "%-20s %-16s %-20s %s\n", s.Name, s.Bridge, orDefault(s.City, "unbound"), orDefault(strings.Join(s.Apps, ","), "-"))
+	}
+}
+
+// Summaries are every profile name, sorted: those with data for any of apps and those configured.
+func Summaries(stateRoot, configDir string, apps []string) []Summary {
 	has := map[string][]string{}
 	for _, app := range apps {
 		for _, n := range dirNames(filepath.Join(stateRoot, "profiles", app)) {
@@ -137,6 +151,7 @@ func ListAll(w io.Writer, stateRoot, configDir string, apps []string) {
 	}
 	slices.Sort(names)
 	bindRoot := filepath.Join(stateRoot, "bindings")
+	out := make([]Summary, 0, len(names))
 	for _, n := range names {
 		city := readCity(bindingFile(bindRoot, n))
 		if city == "" {
@@ -149,8 +164,9 @@ func ListAll(w io.Writer, stateRoot, configDir string, apps []string) {
 			}
 			city = strings.Join(cities, "|")
 		}
-		fmt.Fprintf(w, "%-20s %-16s %-20s %s\n", n, bridgeOf(configDir, n), orDefault(city, "unbound"), orDefault(strings.Join(has[n], ","), "-"))
+		out = append(out, Summary{Name: n, Bridge: bridgeOf(configDir, n), City: city, Apps: has[n]})
 	}
+	return out
 }
 
 func dirNames(root string) []string {

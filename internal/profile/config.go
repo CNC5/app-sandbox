@@ -87,3 +87,39 @@ func LoadConfig(configDir, name string) (Config, error) {
 	}
 	return cfg, nil
 }
+
+// WriteConfig writes a new config for profile name, in the form LoadConfig reads. It never
+// replaces an existing one.
+func WriteConfig(configDir, name string, cfg Config) (path string, err error) {
+	var b strings.Builder
+	for _, f := range []struct {
+		key string
+		v   *string
+	}{
+		{"bridge", cfg.Bridge},
+		{"bridge-subnet", cfg.BridgeSubnet},
+		{"bridge-ip-range", cfg.BridgeIPRange},
+		{"bridge-gateway-mode", cfg.BridgeGatewayMode},
+	} {
+		if f.v != nil {
+			fmt.Fprintf(&b, "%s = %s\n", f.key, *f.v)
+		}
+	}
+	for _, a := range cfg.Allowed {
+		fmt.Fprintf(&b, "allow = %s\n", a)
+	}
+	path = ConfigPath(configDir, name)
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return "", err
+	}
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return "", err
+	}
+	if _, err := f.WriteString(b.String()); err != nil {
+		f.Close()
+		os.Remove(path)
+		return "", err
+	}
+	return path, f.Close()
+}

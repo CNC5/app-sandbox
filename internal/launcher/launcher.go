@@ -83,6 +83,7 @@ type Core struct {
 	ProfileDir    string
 	Profiles      *profile.Store
 	ProfileConfig profile.Config // the name's network settings, below flags and env
+	AllApps       []string       // every app's name, for the profile picker
 
 	HostUID, HostGID int
 	DockerExtra      []string
@@ -93,8 +94,8 @@ type Core struct {
 	envFlags                                                []string // the user's -e flags
 
 	// Which settings a flag or the environment gave; the profile config fills only the others.
-	// profileFlag: the top-level --profile was given.
-	profileFlag, bridgeSet, subnetSet, ipRangeSet, gwModeSet, allowedSet bool
+	// profileFlag: the top-level --profile was given; profileGiven: any --profile or the environment.
+	profileFlag, profileGiven, bridgeSet, subnetSet, ipRangeSet, gwModeSet, allowedSet bool
 }
 
 // Run is what an app's Prepare fills in for the final `docker run`.

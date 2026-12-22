@@ -98,3 +98,23 @@ func TestProfileTwice(t *testing.T) {
 		t.Errorf("app-level only: %v %q", err, c.ProfileName)
 	}
 }
+
+func TestProfileGiven(t *testing.T) {
+	unsetenv(t, "CLAUDE_SANDBOX_PROFILE")
+	if c := NewCore("app", ""); c.profileGiven {
+		t.Error("given without anything")
+	}
+	c := NewCore("app", "")
+	c.SetProfile("work")
+	if !c.profileGiven {
+		t.Error("top-level --profile")
+	}
+	c = NewCore("app", "")
+	if c.parseValue([]string{"--profile=home"}); !c.profileGiven {
+		t.Error("app-level --profile")
+	}
+	t.Setenv("CLAUDE_SANDBOX_PROFILE", "env")
+	if c := NewCore("app", ""); !c.profileGiven {
+		t.Error("environment")
+	}
+}

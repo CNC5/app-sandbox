@@ -97,6 +97,6 @@ func (c *Core) setAppProfile(v string) error {
 	if c.profileFlag && v != c.ProfileName {
 		return fmt.Errorf("--profile given twice (%s before the app, %s after it)", c.ProfileName, v)
 	}
-	c.ProfileName = v
+	c.ProfileName, c.profileGiven = v, true
 	return nil
 }

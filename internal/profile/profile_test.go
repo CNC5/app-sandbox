@@ -6,6 +6,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"claude-sandbox/internal/seal"
 )
 
 func TestBinding(t *testing.T) {
@@ -150,5 +152,37 @@ func TestListAll(t *testing.T) {
 	if len(lines) != 2 || !strings.Contains(lines[0], "Paris") || !strings.HasSuffix(lines[0], "a,b") ||
 		!strings.Contains(lines[1], "br-q") || !strings.Contains(lines[1], "unbound") {
 		t.Errorf("ListAll:\n%s", w.String())
+	}
+}
+
+func TestSummaries(t *testing.T) {
+	state, conf := t.TempDir(), t.TempDir()
+	os.MkdirAll(filepath.Join(state, "profiles", "a", "p"), 0o700)
+	os.MkdirAll(filepath.Join(conf, "profiles"), 0o700)
+	os.WriteFile(ConfigPath(conf, "q"), []byte("bridge = br-q\n"), 0o600)
+	s := Summaries(state, conf, []string{"a", "b"})
+	if len(s) != 2 || s[0].Name != "p" || s[0].Bridge != "-" || !slices.Equal(s[0].Apps, []string{"a"}) ||
+		s[1].Name != "q" || s[1].Bridge != "br-q" || s[1].Apps != nil {
+		t.Errorf("%+v", s)
+	}
+}
+
+func TestWriteConfig(t *testing.T) {
+	dir := t.TempDir()
+	br, sub := "br-w", "10.9.0.0/24"
+	in := Config{Bridge: &br, BridgeSubnet: &sub, Allowed: []seal.Allowed{{Match: "1.2.3.4", City: "Paris"}, {Match: "5.6.7.0/24", City: "Rome"}}}
+	path, err := WriteConfig(dir, "w", in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fi, _ := os.Stat(path); fi.Mode().Perm() != 0o600 {
+		t.Errorf("mode %o", fi.Mode().Perm())
+	}
+	out, err := LoadConfig(dir, "w")
+	if err != nil || *out.Bridge != br || *out.BridgeSubnet != sub || out.BridgeIPRange != nil || !slices.Equal(out.Allowed, in.Allowed) {
+		t.Errorf("%+v %v", out, err)
+	}
+	if _, err := WriteConfig(dir, "w", in); err == nil {
+		t.Error("overwrote an existing config")
 	}
 }

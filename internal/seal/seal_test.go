@@ -100,3 +100,23 @@ func TestPickSubnet(t *testing.T) {
 		}
 	}
 }
+
+func TestHostBridges(t *testing.T) {
+	dir := t.TempDir()
+	for _, p := range []string{"br-b/bridge", "br-a/bridge", "docker0/bridge", "br-0123456789ab/bridge", "eth0"} {
+		os.MkdirAll(filepath.Join(dir, p), 0o755)
+	}
+	old := sysClassNet
+	sysClassNet = dir
+	defer func() { sysClassNet = old }()
+	var names []string
+	for _, b := range HostBridges() {
+		names = append(names, b.Name)
+	}
+	if strings.Join(names, " ") != "br-a br-b" {
+		t.Errorf("%q", names)
+	}
+	if !ValidBridgeName("br-x") || ValidBridgeName("-x") || ValidBridgeName("a-very-long-interface") {
+		t.Error("ValidBridgeName")
+	}
+}

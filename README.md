@@ -69,7 +69,7 @@ flag works. Use `--` to stop launcher parsing explicitly.
 |---|---|
 | `-m, --mount DIR[:NAME]` | Also mount `DIR` at `/projects/NAME` (default `NAME` = basename). Repeatable. Each extra mount is passed to Claude as `--add-dir`. |
 | `-w, --workdir NAME` | Name for the `$PWD` mount (default: basename of `$PWD`). |
-| `--profile NAME` | Use [profile](#profiles) `NAME` (default `default`): its own login, settings and history, and its own bridge and allowed exits if [configured](#per-profile-network). Every app has this; it may also come before the app's name, `sandbox --profile work claude-code`. |
+| `--profile NAME` | Use [profile](#profiles) `NAME` (default `default`; on a terminal, without it, you are [asked](#profiles)): its own login, settings and history, and its own bridge and allowed exits if [configured](#per-profile-network). Every app has this; it may also come before the app's name, `sandbox --profile work claude-code`. |
 | `--rebind` | Accept the current exit city for a profile bound to another. |
 | `--list-profiles` | List profiles, their bridges and bound cities and exit. Before the app's name (`sandbox --list-profiles`), across every app. |
 | `--git` | Forward `$SSH_AUTH_SOCK`, letting the sandbox reach git remotes, plus the `--git-ro` netrc if one exists. Off by default — see [No remote writes by default](#no-remote-writes-by-default). |
@@ -402,6 +402,20 @@ sandbox claude-code --profile work          # the same
 sandbox --list-profiles                     # every name: bridge, bound city, apps with data
 sandbox firefox --profile work --rebind     # accept the current exit city
 ```
+
+Started on a terminal with neither `--profile` nor `$CLAUDE_SANDBOX_PROFILE`, any app asks which
+profile to use, inline (no full-screen takeover; each answer collapses to one line):
+
+```
+? Profile for claude-code: work
+```
+
+The list shows every name with its bridge, bound city and apps, `default` preselected, and
+`+ new profile…` last, which asks for the name, the bridge (the host's bridges are discovered;
+the default writes no key, `Other…` takes any interface name), the subnet when that bridge has
+several, and the allowed exits (`ip=city`, comma separated), then offers to write
+`~/.config/claude-sandbox/profiles/<name>.conf` (mode 600, never over an existing one). Ctrl-C ends
+with status 130. Without a terminal (pipes, scripts) nothing is asked and `default` is used.
 
 - **A profile is bound to the exit city of its first run**, by whichever app, and refused from any
   other city until `--rebind`. The record lives outside the profile, so the sandbox cannot rewrite

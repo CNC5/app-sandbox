@@ -181,3 +181,39 @@ func (b Bridge) Ensure(d *docker.Docker) error {
 	}
 	return nil
 }
+
+// HostBridge is a bridge interface on this host and its global IPv4 networks and addresses.
+type HostBridge struct {
+	Name    string
+	Subnets []string // a.b.c.0/24
+	Addrs   []string // a.b.c.d, one per subnet
+}
+
+// dockerBridge matches the bridges docker makes for its own networks, which are not routed host
+// bridges the sandbox could attach to.
+var dockerBridge = regexp.MustCompile(`^(docker0|br-[0-9a-f]{12})$`)
+
+// HostBridges lists the host's bridges, by the same test Ensure applies, leaving out docker's own.
+func HostBridges() []HostBridge {
+	ents, _ := os.ReadDir(sysClassNet)
+	var out []HostBridge
+	for _, e := range ents {
+		n := e.Name()
+		if dockerBridge.MatchString(n) || !ifName.MatchString(n) {
+			continue
+		}
+		if fi, err := os.Stat(sysClassNet + "/" + n + "/bridge"); err != nil || !fi.IsDir() {
+			continue
+		}
+		b := HostBridge{Name: n}
+		for _, a := range bridgeIPv4(n) {
+			b.Subnets = append(b.Subnets, a.Net)
+			b.Addrs = append(b.Addrs, a.Addr)
+		}
+		out = append(out, b)
+	}
+	return out
+}
+
+// ValidBridgeName reports whether s can name a bridge interface.
+func ValidBridgeName(s string) bool { return ifName.MatchString(s) }

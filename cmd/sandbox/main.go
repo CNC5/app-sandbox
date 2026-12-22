@@ -73,6 +73,7 @@ func run(args []string) int {
 	msg.Prog += " " + name
 
 	c := launcher.NewCore(name, appDir)
+	c.AllApps = apps.Names()
 	if top.profile != "" {
 		c.SetProfile(top.profile)
 	}
