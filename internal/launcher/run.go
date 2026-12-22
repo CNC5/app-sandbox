@@ -64,10 +64,13 @@ func (c *Core) SetProfile(name string) {
 }
 
 // pickProfile asks for the profile, on the terminal, and writes the config of a new one.
-func (c *Core) pickProfile() error {
+func (c *Core) pickProfile(app App) error {
 	rows := profile.Summaries(c.StateRoot, ConfigDir(), c.AllApps)
 	confPath := func(n string) string { return profile.ConfigPath(ConfigDir(), n) }
-	name, cfg, err := pick.Asker{In: os.Stdin, Out: os.Stderr}.Profile(c.App, c.Bridge, rows, confPath)
+	a := pick.Asker{In: os.Stdin, Out: os.Stderr, Discover: func(bridge, subnet string, progress func(int, []seal.Exit)) ([]seal.Exit, error) {
+		return c.discoverExits(app, bridge, subnet, progress)
+	}}
+	name, cfg, err := a.Profile(c.App, c.Bridge, rows, confPath)
 	if errors.Is(err, pick.ErrInterrupted) {
 		return ExitError{Code: 130}
 	}
@@ -82,6 +85,56 @@ func (c *Core) pickProfile() error {
 		msg.Info("wrote %s", path)
 	}
 	c.ProfileName = name
+	return nil
+}
+
+// discoverExits finds the exits of a sandbox on bridge, for a new profile's allowlist. It is the
+// only part of the survey that touches docker or the network: the image is built if missing, the
+// bridge's docker network created, and ip-api.com asked from a throwaway container on it.
+func (c *Core) discoverExits(app App, bridge, subnet string, progress func(int, []seal.Exit)) ([]seal.Exit, error) {
+	d, err := c.findDocker()
+	if err != nil {
+		return nil, err
+	}
+	if !d.ImageExists(c.Image) {
+		msg.Info("image %s not found, building it (this takes a few minutes)", c.Image)
+		if err := c.buildImage(app); err != nil {
+			return nil, err
+		}
+	}
+	b := seal.Bridge{Net: "claude-sandbox-" + bridge, Name: bridge, Subnet: subnet, IPRange: c.BridgeIPRange, GatewayMode: c.BridgeGatewayMode}
+	if err := b.Ensure(d); err != nil {
+		return nil, err
+	}
+	return seal.DiscoverExits(func() (seal.Exit, error) { return seal.ProbeExit(d, b.Net, c.Image, c.User()) }, progress)
+}
+
+func (c *Core) findDocker() (*docker.Docker, error) {
+	if c.Docker == nil {
+		d, err := docker.Find()
+		if err != nil {
+			return nil, err
+		}
+		c.Docker = d
+	}
+	return c.Docker, nil
+}
+
+// buildImage builds c.Image from the app's Dockerfile, for the caller's ids.
+func (c *Core) buildImage(app App) error {
+	d, err := c.findDocker()
+	if err != nil {
+		return err
+	}
+	if _, err := os.Stat(filepath.Join(c.AppDir, "Dockerfile")); err != nil {
+		return fmt.Errorf("no Dockerfile in %s", c.AppDir)
+	}
+	build := []string{"build", "--build-arg", "UID=" + itoa(c.HostUID), "--build-arg", "GID=" + itoa(c.HostGID)}
+	build = append(build, app.BuildArgs()...)
+	if err := run(d.Command(append(build, "-t", c.Image, c.AppDir)...)); err != nil {
+		return err
+	}
+	c.built = true
 	return nil
 }
 
@@ -173,7 +226,7 @@ func Main(c *Core, app App, args []string) error {
 	}
 	// No profile on the command line or in the environment: ask, if someone is there to answer.
 	if !c.profileGiven && isTerminal(0) && isTerminal(2) {
-		if err := c.pickProfile(); err != nil {
+		if err := c.pickProfile(app); err != nil {
 			return err
 		}
 	}
@@ -205,11 +258,10 @@ func Main(c *Core, app App, args []string) error {
 		return err
 	}
 
-	d, err := docker.Find()
+	d, err := c.findDocker()
 	if err != nil {
 		return err
 	}
-	c.Docker = d
 
 	// --- image ---
 	if !c.doBuild && !d.ImageExists(c.Image) {
@@ -217,13 +269,10 @@ func Main(c *Core, app App, args []string) error {
 		c.doBuild = true
 	}
 	if c.doBuild {
-		if _, err := os.Stat(filepath.Join(c.AppDir, "Dockerfile")); err != nil {
-			return fmt.Errorf("no Dockerfile in %s", c.AppDir)
-		}
-		build := []string{"build", "--build-arg", "UID=" + itoa(c.HostUID), "--build-arg", "GID=" + itoa(c.HostGID)}
-		build = append(build, app.BuildArgs()...)
-		if err := run(d.Command(append(build, "-t", c.Image, c.AppDir)...)); err != nil {
-			return err
+		if !c.built {
+			if err := c.buildImage(app); err != nil {
+				return err
+			}
 		}
 		if !c.runAfterBuild {
 			return ErrDone

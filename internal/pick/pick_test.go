@@ -1,6 +1,7 @@
 package pick
 
 import (
+	"errors"
 	"strings"
 	"testing"
 
@@ -52,5 +53,38 @@ func TestBridgeOptions(t *testing.T) {
 	}
 	if opts := bridgeOptions("br-sandbox", nil); !strings.Contains(opts[0].Key, "not on this host") {
 		t.Errorf("%+v", opts)
+	}
+}
+
+func TestExitOptions(t *testing.T) {
+	if o := exitOptions("br-w", true); len(o) != 3 || o[0].Value != exitsDiscover || !strings.Contains(o[0].Key, "br-w") {
+		t.Errorf("%+v", o)
+	}
+	if o := exitOptions("br-w", false); len(o) != 2 || o[0].Value != exitsType || o[1].Value != exitsNone {
+		t.Errorf("%+v", o)
+	}
+}
+
+func TestDiscover(t *testing.T) {
+	var out strings.Builder
+	a := Asker{Out: &out, Discover: func(bridge, subnet string, progress func(int, []seal.Exit)) ([]seal.Exit, error) {
+		if bridge != "br-w" || subnet != "10.9.0.0/24" {
+			t.Errorf("%q %q", bridge, subnet)
+		}
+		seen := []seal.Exit{{IP: "1.2.3.4", City: "Paris"}, {IP: "5.6.7.8", City: "Rome"}}
+		progress(1, seen[:1])
+		return seen, nil
+	}}
+	if got := a.discover("br-w", "10.9.0.0/24"); got != "1.2.3.4=Paris,5.6.7.8=Rome" {
+		t.Errorf("%q", got)
+	}
+	if _, err := parseAllowed(a.discover("br-w", "10.9.0.0/24")); err != nil {
+		t.Errorf("suggestion does not validate: %v", err)
+	}
+	a.Discover = func(string, string, func(int, []seal.Exit)) ([]seal.Exit, error) {
+		return nil, errors.New("docker not found")
+	}
+	if got := a.discover("br-w", "10.9.0.0/24"); got != "" || !strings.Contains(out.String(), "could not discover the exits: docker not found") {
+		t.Errorf("%q\n%s", got, out.String())
 	}
 }

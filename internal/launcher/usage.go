@@ -10,7 +10,8 @@ import (
 func (c *Core) CoreOptions() string {
 	return fmt.Sprintf(`      --profile NAME      Use profile NAME (default: %s; on a terminal,
                           without it or $CLAUDE_SANDBOX_PROFILE, you are
-                          asked, and can create one), kept in
+                          asked, and can create one, its exits checked
+                          on request), kept in
                           $STATE_ROOT/profiles/%s/NAME and mounted
                           read-write. It holds %s.
                           Also accepted before the app's name. The name is

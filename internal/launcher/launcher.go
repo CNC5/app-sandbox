@@ -90,8 +90,8 @@ type Core struct {
 	AppArgs          []string // what the app did not recognise, for it to forward
 	Docker           *docker.Docker
 
-	doBuild, runAfterBuild, useBridge, rebind, listProfiles bool
-	envFlags                                                []string // the user's -e flags
+	doBuild, runAfterBuild, useBridge, rebind, listProfiles, built bool
+	envFlags                                                       []string // the user's -e flags
 
 	// Which settings a flag or the environment gave; the profile config fills only the others.
 	// profileFlag: the top-level --profile was given; profileGiven: any --profile or the environment.

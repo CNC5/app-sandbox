@@ -413,9 +413,16 @@ profile to use, inline (no full-screen takeover; each answer collapses to one li
 The list shows every name with its bridge, bound city and apps, `default` preselected, and
 `+ new profile…` last, which asks for the name, the bridge (the host's bridges are discovered;
 the default writes no key, `Other…` takes any interface name), the subnet when that bridge has
-several, and the allowed exits (`ip=city`, comma separated), then offers to write
+several, and the allowed exits, then offers to write
 `~/.config/claude-sandbox/profiles/<name>.conf` (mode 600, never over an existing one). Ctrl-C ends
 with status 130. Without a terminal (pipes, scripts) nothing is asked and `default` is used.
+
+The allowed exits are typed (`ip=city`, comma separated), left to the allowed-ips file, or, for a
+bridge on this host, discovered: only when you choose that does the survey touch docker or the
+network. It builds the image if missing, creates the bridge's docker network, and asks ip-api.com
+from a throwaway container on it, as the start-up check does. Two checks that agree are the one
+exit; if they differ it keeps checking until 3 in a row bring no new IP (20 at most, within the
+free endpoint's limit), and the set it found is filled in for you to edit and confirm.
 
 - **A profile is bound to the exit city of its first run**, by whichever app, and refused from any
   other city until `--rebind`. The record lives outside the profile, so the sandbox cannot rewrite

@@ -1,6 +1,7 @@
 package seal
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -118,5 +119,47 @@ func TestHostBridges(t *testing.T) {
 	}
 	if !ValidBridgeName("br-x") || ValidBridgeName("-x") || ValidBridgeName("a-very-long-interface") {
 		t.Error("ValidBridgeName")
+	}
+}
+
+func TestDiscoverExits(t *testing.T) {
+	seq := func(ips ...string) (func() (Exit, error), *int) {
+		n := 0
+		return func() (Exit, error) {
+			ip := ips[n%len(ips)]
+			n++
+			return Exit{IP: ip, City: "c-" + ip}, nil
+		}, &n
+	}
+	ips := func(es []Exit) string {
+		var s []string
+		for _, e := range es {
+			s = append(s, e.IP)
+		}
+		return strings.Join(s, " ")
+	}
+
+	p, n := seq("a")
+	if got, err := DiscoverExits(p, nil); err != nil || ips(got) != "a" || *n != 2 {
+		t.Errorf("same twice: %v %v after %d", got, err, *n)
+	}
+	p, n = seq("a", "b", "a", "b", "c", "a", "b", "c", "c")
+	if got, err := DiscoverExits(p, nil); err != nil || ips(got) != "a b c" || *n != 8 {
+		t.Errorf("pool: %v %v after %d", got, err, *n)
+	}
+	n0 := 0
+	rotating := func() (Exit, error) { n0++; return Exit{IP: string(rune('A' + n0))}, nil }
+	if got, _ := DiscoverExits(rotating, nil); len(got) != maxChecks || n0 != maxChecks {
+		t.Errorf("endless: %d exits after %d", len(got), n0)
+	}
+	boom := errors.New("boom")
+	if _, err := DiscoverExits(func() (Exit, error) { return Exit{}, boom }, nil); !errors.Is(err, boom) {
+		t.Errorf("error: %v", err)
+	}
+	var calls int
+	p, _ = seq("a", "b", "a", "b", "a")
+	DiscoverExits(p, func(int, []Exit) { calls++ })
+	if calls != 5 {
+		t.Errorf("progress called %d times", calls)
 	}
 }

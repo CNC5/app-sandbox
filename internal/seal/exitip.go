@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 
 	"claude-sandbox/internal/docker"
@@ -27,12 +28,9 @@ var tzName = regexp.MustCompile(`^[A-Za-z0-9_+-]+(/[A-Za-z0-9_+-]+)+$`)
 // matchExit checks an ip-api.com reply against the allowlist. The zone is validated here for form
 // only; whether the image has it is the caller's question.
 func matchExit(body, network string, allowed []Allowed) (Exit, Allowed, error) {
-	var r ipAPIReply
-	if json.Unmarshal([]byte(body), &r) != nil || r.Status != "success" {
-		return Exit{}, Allowed{}, fmt.Errorf("exit-IP check: ip-api.com did not report success: %s", body)
-	}
-	if r.Query == "" {
-		return Exit{}, Allowed{}, fmt.Errorf("exit-IP check: no address in ip-api.com reply: %s", body)
+	r, err := parseReply(body)
+	if err != nil {
+		return Exit{}, Allowed{}, err
 	}
 	for _, a := range allowed {
 		if !Matches(r.Query, a.Match) {
@@ -51,6 +49,18 @@ func matchExit(body, network string, allowed []Allowed) (Exit, Allowed, error) {
 	return Exit{}, Allowed{}, fmt.Errorf("exit IP %s (%s) is not in the allowed list — refusing to start. Check where network '%s' routes, or the allowlist.", r.Query, orDefault(r.City, "unknown city"), network)
 }
 
+// parseReply decodes an ip-api.com reply that reports success and an address.
+func parseReply(body string) (ipAPIReply, error) {
+	var r ipAPIReply
+	if json.Unmarshal([]byte(body), &r) != nil || r.Status != "success" {
+		return r, fmt.Errorf("exit-IP check: ip-api.com did not report success: %s", body)
+	}
+	if r.Query == "" {
+		return r, fmt.Errorf("exit-IP check: no address in ip-api.com reply: %s", body)
+	}
+	return r, nil
+}
+
 func orDefault(s, d string) string {
 	if s == "" {
 		return d
@@ -65,11 +75,9 @@ func orDefault(s, d string) string {
 // expects for that IP. On success the timezone of that city becomes the sandbox's TZ; a missing
 // zone, or one the image's tzdata does not have, is a refusal too.
 func CheckExitIP(d *docker.Docker, network, image, user string, allowed []Allowed) (Exit, error) {
-	body, err := d.CombinedOutput("run", "--rm", "--network", network, "--cap-drop", "ALL",
-		"--security-opt", "no-new-privileges", "--user", user, image,
-		"curl", "-fsS", "--max-time", "10", "http://ip-api.com/json?fields=status,message,query,city,timezone")
+	body, err := askIPAPI(d, network, image, user)
 	if err != nil {
-		return Exit{}, fmt.Errorf("exit-IP check: could not reach ip-api.com from network '%s': %s", network, body)
+		return Exit{}, err
 	}
 	exit, entry, err := matchExit(body, network, allowed)
 	if err != nil {
@@ -81,4 +89,62 @@ func CheckExitIP(d *docker.Docker, network, image, user string, allowed []Allowe
 	}
 	msg.Info("exit IP %s is allowed (%s), city %s, timezone %s", exit.IP, entry.Match, exit.City, exit.TZ)
 	return exit, nil
+}
+
+// askIPAPI is ip-api.com's reply, fetched from a throwaway container on network.
+func askIPAPI(d *docker.Docker, network, image, user string) (string, error) {
+	body, err := d.CombinedOutput("run", "--rm", "--network", network, "--cap-drop", "ALL",
+		"--security-opt", "no-new-privileges", "--user", user, image,
+		"curl", "-fsS", "--max-time", "10", "http://ip-api.com/json?fields=status,message,query,city,timezone")
+	if err != nil {
+		return "", fmt.Errorf("exit-IP check: could not reach ip-api.com from network '%s': %s", network, body)
+	}
+	return body, nil
+}
+
+// ProbeExit is network's exit as ip-api.com sees it, checked against nothing.
+func ProbeExit(d *docker.Docker, network, image, user string) (Exit, error) {
+	body, err := askIPAPI(d, network, image, user)
+	if err != nil {
+		return Exit{}, err
+	}
+	r, err := parseReply(body)
+	if err != nil {
+		return Exit{}, err
+	}
+	return Exit{IP: r.Query, City: r.City, TZ: r.Timezone}, nil
+}
+
+// Discovery limits: a pool is taken as complete after quietChecks checks in a row bring no new
+// address, and ip-api.com's free endpoint allows 45 requests a minute.
+const (
+	quietChecks = 3
+	maxChecks   = 20
+)
+
+// DiscoverExits finds the exits behind a network: two checks that agree are the one exit;
+// otherwise it keeps checking until no new addresses appear. Exits are distinct by IP, in the
+// order first seen. progress, if set, is called after every check.
+func DiscoverExits(probe func() (Exit, error), progress func(checks int, seen []Exit)) ([]Exit, error) {
+	var seen []Exit
+	quiet := 0
+	for n := 1; n <= maxChecks; n++ {
+		e, err := probe()
+		if err != nil {
+			return seen, err
+		}
+		if slices.ContainsFunc(seen, func(s Exit) bool { return s.IP == e.IP }) {
+			quiet++
+		} else {
+			seen = append(seen, e)
+			quiet = 0
+		}
+		if progress != nil {
+			progress(n, seen)
+		}
+		if n == 2 && len(seen) == 1 || quiet >= quietChecks {
+			break
+		}
+	}
+	return seen, nil
 }

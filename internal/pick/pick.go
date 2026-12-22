@@ -21,14 +21,20 @@ var ErrInterrupted = errors.New("interrupted")
 
 // Option values that cannot be names (profile ids and interface names start alphanumeric).
 const (
-	newProfile  = "+new"
-	otherBridge = "+other"
+	newProfile    = "+new"
+	otherBridge   = "+other"
+	exitsDiscover = "+discover"
+	exitsType     = "+type"
+	exitsNone     = "+none"
 )
 
 // Asker asks on In and draws on Out, the terminal.
 type Asker struct {
 	In  io.Reader
 	Out io.Writer
+	// Discover finds the exits of a sandbox on bridge (with subnet, if one was chosen), calling
+	// progress after every check. It is the survey's only network access, run only on request.
+	Discover func(bridge, subnet string, progress func(checks int, seen []seal.Exit)) ([]seal.Exit, error)
 }
 
 // Profile asks for app's profile among rows, or for a new one: its name, bridge (defBridge, the
@@ -98,7 +104,30 @@ func (a Asker) Profile(app, defBridge string, rows []profile.Summary, confPath f
 		cfg.BridgeSubnet = &subnet
 	}
 
+	// The exits are discovered only on request: nothing goes on the network unasked.
+	onHost := slices.ContainsFunc(bridges, func(b seal.HostBridge) bool { return b.Name == orDefault(bridge, defBridge) })
+	how := exitsType
+	if err := askAs(a, huh.NewSelect[string]().
+		Title("Allowed exits").
+		Options(exitOptions(orDefault(bridge, defBridge), onHost && a.Discover != nil)...).
+		Value(&how), "Allowed exits", &how, func(v string) string {
+		switch v {
+		case exitsDiscover:
+			return "discover"
+		case exitsNone:
+			return "none"
+		}
+		return "type"
+	}); err != nil {
+		return "", nil, err
+	}
+	if how == exitsNone {
+		return a.finish(name, cfg, confPath)
+	}
 	allow := ""
+	if how == exitsDiscover {
+		allow = a.discover(orDefault(bridge, defBridge), deref(cfg.BridgeSubnet))
+	}
 	if err := askAs(a, huh.NewInput().
 		Title("Allowed exits").
 		Description("ip=city, comma separated; blank uses the allowed-ips file").
@@ -107,7 +136,11 @@ func (a Asker) Profile(app, defBridge string, rows []profile.Summary, confPath f
 		return "", nil, err
 	}
 	cfg.Allowed, _ = parseAllowed(allow)
+	return a.finish(name, cfg, confPath)
+}
 
+// finish offers to write cfg, if it holds anything.
+func (a Asker) finish(name string, cfg *profile.Config, confPath func(string) string) (string, *profile.Config, error) {
 	if cfg.Bridge == nil && cfg.BridgeSubnet == nil && len(cfg.Allowed) == 0 {
 		return name, nil, nil
 	}
@@ -125,6 +158,34 @@ func (a Asker) Profile(app, defBridge string, rows []profile.Summary, confPath f
 		return name, nil, nil
 	}
 	return name, cfg, nil
+}
+
+// discover runs a.Discover with a progress line, and gives what it found as the input's value. A
+// failure is a note: the exits can still be typed.
+func (a Asker) discover(bridge, subnet string) string {
+	fmt.Fprintf(a.Out, "  checking the exit of %s…", bridge)
+	exits, err := a.Discover(bridge, subnet, func(n int, seen []seal.Exit) {
+		fmt.Fprintf(a.Out, "\r\x1b[K  checking the exit of %s… %s (%d checks)", bridge, describeExits(seen), n)
+	})
+	fmt.Fprint(a.Out, "\r\x1b[K")
+	if err != nil {
+		fmt.Fprintf(a.Out, "  (could not discover the exits: %v)\n", err)
+		return ""
+	}
+	fmt.Fprintf(a.Out, "  exits of %s: %s\n", bridge, describeExits(exits))
+	var set []string
+	for _, e := range exits {
+		set = append(set, seal.Allowed{Match: e.IP, City: e.City}.String())
+	}
+	return strings.Join(set, ",")
+}
+
+func describeExits(exits []seal.Exit) string {
+	var s []string
+	for _, e := range exits {
+		s = append(s, e.IP+" "+orDefault(e.City, "unknown city"))
+	}
+	return strings.Join(s, ", ")
 }
 
 // ask runs one question, then leaves its answer as a single line where it was drawn.
@@ -191,6 +252,26 @@ func bridgeOptions(def string, bridges []seal.HostBridge) []huh.Option[string] {
 	}
 	opts = append([]huh.Option[string]{huh.NewOption(d, "")}, opts...)
 	return append(opts, huh.NewOption("Other…", otherBridge))
+}
+
+// exitOptions are the ways to give the allowed exits; discovering them needs the bridge on this
+// host.
+func exitOptions(bridge string, canDiscover bool) []huh.Option[string] {
+	opts := []huh.Option[string]{
+		huh.NewOption("Type them", exitsType),
+		huh.NewOption("None (use the allowed-ips file)", exitsNone),
+	}
+	if canDiscover {
+		opts = append([]huh.Option[string]{huh.NewOption("Discover from "+bridge+" (checks its exit now)", exitsDiscover)}, opts...)
+	}
+	return opts
+}
+
+func deref(s *string) string {
+	if s == nil {
+		return ""
+	}
+	return *s
 }
 
 func subnetsOf(name string, bridges []seal.HostBridge) []string {
