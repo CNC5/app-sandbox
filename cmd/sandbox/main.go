@@ -17,6 +17,7 @@ import (
 	"strings"
 
 	"claude-sandbox/internal/apps"
+	"claude-sandbox/internal/assets"
 	"claude-sandbox/internal/launcher"
 	"claude-sandbox/internal/msg"
 	"claude-sandbox/internal/profile"
@@ -37,8 +38,6 @@ func run(args []string) int {
 		fmt.Fprintf(os.Stderr, "sandbox: cannot locate the executable: %v\n", err)
 		return 1
 	}
-	// The repo: apps/<name>/ next to the binary holds each app's Dockerfile and files.
-	repo := filepath.Dir(self)
 	msg.Prog = filepath.Base(self)
 	names := strings.Join(apps.Names(), " ")
 
@@ -61,13 +60,14 @@ func run(args []string) int {
 	}
 	name := args[0]
 	app, ok := apps.Get(name)
-	appDir := filepath.Join(repo, "apps", name)
 	if !appName.MatchString(name) || !ok {
 		fmt.Fprintf(os.Stderr, "%s: no such app: %s (apps: %s)\n", msg.Prog, name, names)
 		return 1
 	}
-	if fi, err := os.Stat(appDir); err != nil || !fi.IsDir() {
-		fmt.Fprintf(os.Stderr, "%s: no %s next to the binary — build it inside the repo: make build\n", msg.Prog, appDir)
+	// apps/<name>/, the app's Dockerfile and files, is embedded in the binary and unpacked here.
+	appDir, err := assets.AppDir(launcher.CacheDir(), name)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "%s: %s\n", msg.Prog, err)
 		return 1
 	}
 	msg.Prog += " " + name

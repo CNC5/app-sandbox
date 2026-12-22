@@ -221,7 +221,7 @@ func (a *App) Prepare(c *launcher.Core, r *launcher.Run) error {
 	default:
 		prof := filepath.Join(c.AppDir, "seccomp.json")
 		if _, err := os.Stat(prof); err != nil {
-			return fmt.Errorf("firefox: %s is missing — run %s/update-seccomp.sh", prof, c.AppDir)
+			return fmt.Errorf("firefox: %s is missing — run apps/firefox/update-seccomp.sh in the repo, then make build", prof)
 		}
 		r.Security = append(r.Security, "--security-opt", "seccomp="+prof)
 		r.Tag("ff-sandbox:seccomp")

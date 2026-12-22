@@ -18,17 +18,20 @@ Run Claude Code inside a throwaway Docker container, without it feeling like one
 
 ## Install
 
-The launcher is a Go program (Go 1.27 or later, no dependencies beyond the standard library). Build
-it inside the checkout: it finds each app's `Dockerfile` in `apps/` next to the binary, so link it
-rather than copying or `go install`ing it.
+The launcher is a Go program (Go 1.27 or later, no dependencies beyond the standard library). `make`
+builds a statically linked binary with `apps/` (each app's `Dockerfile` and files) embedded in it, so
+it is portable: copy it anywhere. At run time it unpacks the apps to
+`~/.cache/claude-sandbox/apps/<version>/`, and replaces older versions there.
 
 ```sh
 git clone <this repo> ~/Documents/code/claude-sandbox   # or just have the directory
 make -C ~/Documents/code/claude-sandbox                 # builds ./app-sandbox
-ln -s ~/Documents/code/claude-sandbox/app-sandbox ~/.local/bin/sandbox
+install ~/Documents/code/claude-sandbox/app-sandbox ~/.local/bin/sandbox
 ```
 
-Run `make` again after pulling changes to the launcher; `make test` runs the tests.
+Run `make` again after pulling changes, including changes under `apps/`, which only reach the
+binary through a rebuild; `make test` runs the tests. Plain `go build` fails: the embedded
+`internal/assets/apps.tar` is made by `make`.
 
 The first run builds the image automatically (a few minutes — it downloads ~600MB of toolchains).
 You can also build it explicitly:

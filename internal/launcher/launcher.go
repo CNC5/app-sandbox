@@ -61,7 +61,7 @@ func (e ExitError) Error() string { return "exit status " + itoa(e.Code) }
 // Core is the launcher's state, which apps read and, through AppArgs, add to.
 type Core struct {
 	App       string // the app's name
-	AppDir    string // apps/<name> in the repo
+	AppDir    string // apps/<name>, unpacked from the binary
 	StateRoot string // $XDG_DATA_HOME/claude-sandbox
 
 	Image             string
@@ -177,6 +177,11 @@ func orDefault(s, d string) string {
 // StateRoot is $XDG_DATA_HOME/claude-sandbox.
 func StateRoot() string {
 	return filepath.Join(envOr("XDG_DATA_HOME", filepath.Join(os.Getenv("HOME"), ".local", "share")), "claude-sandbox")
+}
+
+// CacheDir is $XDG_CACHE_HOME/claude-sandbox.
+func CacheDir() string {
+	return filepath.Join(envOr("XDG_CACHE_HOME", filepath.Join(os.Getenv("HOME"), ".cache")), "claude-sandbox")
 }
 
 // ConfigDir is $XDG_CONFIG_HOME/claude-sandbox.

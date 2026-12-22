@@ -1,5 +1,5 @@
 // Package apps is the registry of apps. Adding one means an implementation of launcher.App, an
-// entry here, and a directory apps/<name>/ in the repo holding its Dockerfile.
+// entry here, and a directory apps/<name>/ in the repo holding its Dockerfile (embedded by make build).
 package apps
 
 import (
