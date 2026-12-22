@@ -1,0 +1,168 @@
+// Package launcher runs an app inside an ephemeral, sealed docker container.
+//
+// The seal is app-independent and lives here and in package seal: the container is attached to
+// the host bridge (no masquerading), the launcher refuses to start unless the network's exit IP is
+// on the ip=city allowlist and geolocates to the expected city, TZ is set from that city, and the
+// baseline hardening (--pids-limit, plus whatever the app adds) is applied.
+//
+// An app is an implementation of App, registered in package apps, plus a directory apps/<name>/
+// in the repo holding its Dockerfile (the build context of --build) and any files it mounts.
+package launcher
+
+import (
+	"errors"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+
+	"claude-sandbox/internal/docker"
+	"claude-sandbox/internal/profile"
+)
+
+const (
+	ContainerHome = "/home/claude"
+	ProjectRoot   = "/projects"
+)
+
+// App is what an app provides. The launcher calls, in this order: Profile, Exclusive, BuildArgs
+// and DefaultImage right after construction; ParseArg at every argument the core does not own;
+// Validate after parsing, before docker is touched; Prepare after the image exists, the seal
+// checks passed and the profile is mounted.
+type App interface {
+	// DefaultImage is the image used unless --image says otherwise.
+	DefaultImage() string
+	// Profile lists the config entries a profile holds.
+	Profile() []profile.Entry
+	// Exclusive allows one container per profile.
+	Exclusive() bool
+	// BuildArgs are extra `docker build` arguments.
+	BuildArgs() []string
+	// Usage prints the app's --help; c.CoreOptions and c.CoreEnv give the shared blocks.
+	Usage(w io.Writer, c *Core)
+	// ParseArg is called with the remaining arguments at the first one the core does not own, and
+	// returns how many it consumed (>= 1). Unknown arguments go to c.AppArgs.
+	ParseArg(c *Core, args []string) (int, error)
+	// Validate may return ErrDone to end the run successfully (e.g. after listing something).
+	Validate(c *Core) error
+	// Prepare fills r: mounts, env, security flags, tags, the command, its name and workdir.
+	Prepare(c *Core, r *Run) error
+}
+
+// ErrDone ends a run early with exit status 0.
+var ErrDone = errors.New("done")
+
+// ExitError ends a run with the given status and no message of its own.
+type ExitError struct{ Code int }
+
+func (e ExitError) Error() string { return "exit status " + itoa(e.Code) }
+
+// Core is the launcher's state, which apps read and, through AppArgs, add to.
+type Core struct {
+	App       string // the app's name
+	AppDir    string // apps/<name> in the repo
+	StateRoot string // $XDG_DATA_HOME/claude-sandbox
+
+	Image             string
+	Net               string
+	Bridge            string
+	BridgeSubnet      string
+	BridgeIPRange     string
+	BridgeGatewayMode string
+	AllowedIPs        string
+	AllowedIPsFile    string
+
+	BridgeAttached bool
+	IPCheck        bool
+	ExitIP         string
+	ExitCity       string
+	ExitTZ         string // timezone of the exit city, becomes TZ in the sandbox
+
+	ProfileName string
+	ProfileDir  string
+	Profiles    *profile.Store
+
+	HostUID, HostGID int
+	DockerExtra      []string
+	AppArgs          []string // what the app did not recognise, for it to forward
+	Docker           *docker.Docker
+
+	doBuild, runAfterBuild, useBridge, rebind, listProfiles bool
+	envFlags                                                []string // the user's -e flags
+}
+
+// Run is what an app's Prepare fills in for the final `docker run`.
+type Run struct {
+	Mounts   []string // -v ... flags
+	AutoEnv  []string // launcher-derived -e flags; emitted before the user's
+	Security []string
+	Tags     []string // CLAUDE_SANDBOX_FLAGS, for the status line
+	Cmd      []string
+	Name     string // container name: sandbox-<app>-<Name>-<pid>
+	Workdir  string
+	Announce bool // print the final tags (for apps with no status line)
+
+	mu       sync.Mutex
+	cleanups []func()
+}
+
+func (r *Run) Mount(spec string) { r.Mounts = append(r.Mounts, "-v", spec) }
+func (r *Run) Env(kv string)     { r.AutoEnv = append(r.AutoEnv, "-e", kv) }
+func (r *Run) Tag(t ...string)   { r.Tags = append(r.Tags, t...) }
+
+// OnExit registers f to run when the launcher exits, whichever way. An app that registers anything
+// keeps the launcher alive as the container's parent instead of exec'ing docker. The returned
+// function runs f now, once, and unregisters it.
+func (r *Run) OnExit(f func()) (done func()) {
+	var once sync.Once
+	g := func() { once.Do(f) }
+	r.mu.Lock()
+	r.cleanups = append(r.cleanups, g)
+	r.mu.Unlock()
+	return g
+}
+
+func (r *Run) keepParent() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return len(r.cleanups) > 0
+}
+
+func (r *Run) cleanup() {
+	r.mu.Lock()
+	cs := r.cleanups
+	r.mu.Unlock()
+	for i := len(cs) - 1; i >= 0; i-- {
+		cs[i]()
+	}
+}
+
+// ExpandTilde replaces a leading ~ with $HOME.
+func ExpandTilde(p string) string {
+	if strings.HasPrefix(p, "~") {
+		return os.Getenv("HOME") + p[1:]
+	}
+	return p
+}
+
+// Canonical resolves p like readlink -f: absolute, with every symlink resolved.
+func Canonical(p string) (string, error) {
+	abs, err := filepath.Abs(p)
+	if err != nil {
+		return "", err
+	}
+	return filepath.EvalSymlinks(abs)
+}
+
+func envOr(key, def string) string {
+	if v := os.Getenv(key); v != "" {
+		return v
+	}
+	return def
+}
+
+// ConfigDir is $XDG_CONFIG_HOME/claude-sandbox.
+func ConfigDir() string {
+	return filepath.Join(envOr("XDG_CONFIG_HOME", filepath.Join(os.Getenv("HOME"), ".config")), "claude-sandbox")
+}

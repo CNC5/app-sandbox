@@ -1,0 +1,349 @@
+package launcher
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"os/signal"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"syscall"
+	"unsafe"
+
+	"claude-sandbox/internal/docker"
+	"claude-sandbox/internal/ids"
+	"claude-sandbox/internal/msg"
+	"claude-sandbox/internal/profile"
+	"claude-sandbox/internal/seal"
+)
+
+// NewCore sets the defaults, from the environment, for app name in appDir.
+func NewCore(name, appDir string) *Core {
+	gwMode, set := os.LookupEnv("CLAUDE_SANDBOX_BRIDGE_GATEWAY_MODE")
+	if !set {
+		// Docker (27+) drops packets addressed to a container unless they arrive on its own
+		// bridge, which kills replies routed in from the bridge's egress. "routed" turns that
+		// off; "" leaves docker's default.
+		gwMode = "routed"
+	}
+	return &Core{
+		App:               name,
+		AppDir:            appDir,
+		StateRoot:         filepath.Join(envOr("XDG_DATA_HOME", filepath.Join(os.Getenv("HOME"), ".local", "share")), "claude-sandbox"),
+		Net:               os.Getenv("CLAUDE_SANDBOX_NET"),
+		Bridge:            envOr("CLAUDE_SANDBOX_BRIDGE", "br-sandbox"),
+		BridgeSubnet:      os.Getenv("CLAUDE_SANDBOX_BRIDGE_SUBNET"),
+		BridgeIPRange:     os.Getenv("CLAUDE_SANDBOX_BRIDGE_IP_RANGE"),
+		BridgeGatewayMode: gwMode,
+		AllowedIPs:        os.Getenv("CLAUDE_SANDBOX_ALLOWED_IPS"),
+		AllowedIPsFile:    envOr("CLAUDE_SANDBOX_ALLOWED_IPS_FILE", filepath.Join(ConfigDir(), "allowed-ips")),
+		ProfileName:       envOr("CLAUDE_SANDBOX_PROFILE", "default"),
+		IPCheck:           true,
+		useBridge:         true,
+		runAfterBuild:     true,
+		HostUID:           os.Getuid(),
+		HostGID:           os.Getgid(),
+	}
+}
+
+// User is the --user value for every container: the caller's uid:gid.
+func (c *Core) User() string { return fmt.Sprintf("%d:%d", c.HostUID, c.HostGID) }
+
+// Main runs app with the arguments that follow its name. It returns only on failure, on ErrDone,
+// or when the container ran as a child; otherwise it execs docker.
+func Main(c *Core, app App, args []string) error {
+	c.Image = app.DefaultImage()
+	c.Profiles = profile.New(c.StateRoot, c.App, app.Profile())
+	r := &Run{}
+	defer r.cleanup()
+	stopSignals := cleanupOnSignal(r)
+	defer stopSignals()
+
+	if err := c.parse(app, args); err != nil {
+		return err
+	}
+
+	// The default network is the host bridge. An explicit --net / $CLAUDE_SANDBOX_NET takes its
+	// place; --no-bridge falls back to docker's own bridge network.
+	if c.Net == "" {
+		if c.useBridge {
+			c.Net = "claude-sandbox-" + c.Bridge
+			c.BridgeAttached = true
+		} else {
+			c.Net = "bridge"
+		}
+	}
+
+	if c.listProfiles {
+		c.Profiles.List(os.Stdout)
+		return ErrDone
+	}
+	if !ids.IsPlausibleID(c.ProfileName) {
+		return fmt.Errorf("not a usable profile name: %s", c.ProfileName)
+	}
+	if err := app.Validate(c); err != nil {
+		return err
+	}
+
+	d, err := docker.Find()
+	if err != nil {
+		return err
+	}
+	c.Docker = d
+
+	// --- image ---
+	if !c.doBuild && !d.ImageExists(c.Image) {
+		msg.Info("image %s not found, building it (this takes a few minutes)", c.Image)
+		c.doBuild = true
+	}
+	if c.doBuild {
+		if _, err := os.Stat(filepath.Join(c.AppDir, "Dockerfile")); err != nil {
+			return fmt.Errorf("no Dockerfile in %s", c.AppDir)
+		}
+		build := []string{"build", "--build-arg", "UID=" + itoa(c.HostUID), "--build-arg", "GID=" + itoa(c.HostGID)}
+		build = append(build, app.BuildArgs()...)
+		if err := run(d.Command(append(build, "-t", c.Image, c.AppDir)...)); err != nil {
+			return err
+		}
+		if !c.runAfterBuild {
+			return ErrDone
+		}
+	}
+	imgUID, imgGID := d.ImageLabel(c.Image, "sandbox.uid"), d.ImageLabel(c.Image, "sandbox.gid")
+	if imgUID != "" && (imgUID != itoa(c.HostUID) || imgGID != itoa(c.HostGID)) {
+		msg.Warn("image %s was built for %s:%s but you are %s;", c.Image, imgUID, imgGID, c.User())
+		msg.Warn("files stay correctly owned, but the container user will be unnamed.")
+		msg.Warn("run '%s --build' to rebuild for your ids.", msg.Prog)
+	}
+
+	// --- network ---
+	// Before the clone and the mounts, so a refusal costs nothing. It needs the image (for curl),
+	// hence after the build.
+	if c.BridgeAttached {
+		b := seal.Bridge{Net: c.Net, Name: c.Bridge, Subnet: c.BridgeSubnet, IPRange: c.BridgeIPRange, GatewayMode: c.BridgeGatewayMode}
+		if err := b.Ensure(d); err != nil {
+			return err
+		}
+	}
+	for _, a := range c.DockerExtra {
+		if IsNetworkArg(a) {
+			msg.Warn("--docker-arg %s overrides the sandbox network; the exit-IP check ran against '%s', not that.", a, c.Net)
+		}
+	}
+	if c.IPCheck {
+		if c.Net == "none" {
+			msg.Warn("--net none: no exit to check, skipping the exit-IP check")
+		} else {
+			allowed, err := seal.LoadAllowed(c.AllowedIPs, ExpandTilde(c.AllowedIPsFile))
+			if err != nil {
+				return err
+			}
+			exit, err := seal.CheckExitIP(d, c.Net, c.Image, c.User(), allowed)
+			if err != nil {
+				return err
+			}
+			c.ExitIP, c.ExitCity, c.ExitTZ = exit.IP, exit.City, exit.TZ
+		}
+	}
+
+	// --- profile ---
+	needBind, err := c.Profiles.CheckBinding(c.ProfileName, c.ExitCity, c.Net, c.rebind)
+	if err != nil {
+		return err
+	}
+	c.ProfileDir = c.Profiles.Dir(c.ProfileName)
+	mounts, err := c.Profiles.Prepare(c.ProfileName, ContainerHome)
+	if err != nil {
+		return err
+	}
+	r.Mounts = append(r.Mounts, mounts...)
+	if app.Exclusive() {
+		if running := d.Running("label=sandbox.app="+c.App, "label=sandbox.profile="+c.ProfileName); running != "" {
+			return fmt.Errorf("profile %s is already open in %s", c.ProfileName, running)
+		}
+	}
+	r.Tag("profile:" + c.ProfileName)
+
+	// --- the app: mounts, credentials, command ---
+	if err := app.Prepare(c, r); err != nil {
+		return err
+	}
+	if r.Name == "" || r.Workdir == "" || len(r.Cmd) == 0 {
+		return fmt.Errorf("app %s did not set its container name, workdir and command", c.App)
+	}
+
+	// A fork bomb stays in here. Threads count, so leave room for make -j and Go;
+	// --docker-arg --pids-limit=N comes later and wins.
+	r.Security = append(r.Security, "--pids-limit", "4096")
+
+	if c.BridgeAttached {
+		r.Tag("bridge:" + c.Bridge)
+	} else if c.Net != "bridge" {
+		r.Tag("net:" + c.Net)
+	}
+	if c.ExitIP != "" {
+		r.Tag("exit-ip:ok", "city:"+strings.Map(func(r rune) rune {
+			if strings.ContainsRune(" \t\n\v\f\r", r) {
+				return '_'
+			}
+			return r
+		}, c.ExitCity), "tz:"+c.ExitTZ)
+	}
+	r.Env("CLAUDE_SANDBOX_FLAGS=" + strings.Join(r.Tags, " "))
+	if r.Announce {
+		msg.Info("%s", strings.Join(r.Tags, " "))
+	}
+	for _, v := range []string{"TERM", "COLORTERM"} {
+		if val := os.Getenv(v); val != "" {
+			r.Env(v + "=" + val)
+		}
+	}
+	// The exit city's timezone wins over the host's TZ.
+	if c.ExitTZ != "" {
+		r.Env("TZ=" + c.ExitTZ)
+	} else if tz := os.Getenv("TZ"); tz != "" {
+		r.Env("TZ=" + tz)
+	}
+
+	argv := c.runArgv(r, os.Getpid(), isTerminal(0) && isTerminal(1))
+
+	if needBind {
+		if err := c.Profiles.Bind(c.ProfileName, c.ExitCity, c.ExitTZ); err != nil {
+			return err
+		}
+	}
+
+	if !r.keepParent() {
+		stopSignals()
+		return syscall.Exec(d.Path, argv, os.Environ())
+	}
+	// Something has to be cleaned up after the container (claude --ssh-hosts: the dedicated
+	// agent), so docker runs as a child.
+	return runChild(d.Path, argv, stopSignals)
+}
+
+// runArgv is the final docker run command line. AutoEnv comes before the user's -e flags: docker
+// keeps the LAST occurrence of a duplicate key, so this is what makes an explicit -e override the
+// launcher's own value rather than the other way round.
+func (c *Core) runArgv(r *Run, pid int, tty bool) []string {
+	// Always keep stdin attached (so `echo cmd | sandbox claude-code --shell` works), but only
+	// allocate a TTY when we actually have one (so `... -p ... | jq` works too).
+	argv := []string{"docker", "run", "--rm", "--init", "-i"}
+	if tty {
+		argv = append(argv, "-t")
+	}
+	argv = append(argv,
+		"--user", c.User(),
+		"--hostname", "claude-sandbox",
+		"--name", fmt.Sprintf("sandbox-%s-%s-%d", c.App, r.Name, pid),
+		"--label", "sandbox.app="+c.App,
+		"--label", "sandbox.profile="+c.ProfileName,
+		"--network", c.Net,
+		"-e", "HOME="+ContainerHome,
+		"-w", r.Workdir)
+	argv = append(argv, r.Security...)
+	argv = append(argv, r.Mounts...)
+	argv = append(argv, r.AutoEnv...)
+	argv = append(argv, c.envFlags...)
+	argv = append(argv, c.DockerExtra...)
+	argv = append(argv, c.Image)
+	return append(argv, r.Cmd...)
+}
+
+// IsNetworkArg reports whether a raw docker argument would replace the container's network.
+func IsNetworkArg(a string) bool {
+	for _, f := range []string{"--network", "--net"} {
+		if a == f || strings.HasPrefix(a, f+"=") {
+			return true
+		}
+	}
+	return false
+}
+
+// run runs a command whose output the user sees; its failure ends the launcher with its status.
+func run(cmd *exec.Cmd) error {
+	err := cmd.Run()
+	var ee *exec.ExitError
+	if errors.As(err, &ee) {
+		return ExitError{Code: exitCode(ee.ProcessState)}
+	}
+	return err
+}
+
+func exitCode(ps *os.ProcessState) int {
+	if ws, ok := ps.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
+		return 128 + int(ws.Signal())
+	}
+	return ps.ExitCode()
+}
+
+// cleanupOnSignal runs r's cleanups and exits when the launcher is interrupted before the
+// container starts. The returned function stops that.
+func cleanupOnSignal(r *Run) (stop func()) {
+	ch := make(chan os.Signal, 1)
+	signal.Notify(ch, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
+	done := make(chan struct{})
+	go func() {
+		select {
+		case s := <-ch:
+			r.cleanup()
+			os.Exit(128 + int(s.(syscall.Signal)))
+		case <-done:
+		}
+	}()
+	var stopped bool
+	return func() {
+		if !stopped {
+			stopped = true
+			signal.Stop(ch)
+			close(done)
+		}
+	}
+}
+
+// runChild runs docker and waits for it. SIGINT reaches docker from the terminal, so the parent
+// only swallows it; TERM and HUP are passed on, and end the launcher with 143 as the shell
+// launcher's trap did. The deferred cleanups in Main run on the way out.
+// stopPrevious ends the pre-start signal handling once this one is in place.
+func runChild(path string, argv []string, stopPrevious func()) error {
+	cmd := exec.Command(path, argv[1:]...)
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
+	ch := make(chan os.Signal, 4)
+	signal.Notify(ch, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
+	stopPrevious()
+	if err := cmd.Start(); err != nil {
+		signal.Stop(ch)
+		return err
+	}
+	var terminated atomic.Bool
+	go func() {
+		for s := range ch {
+			if s == syscall.SIGINT {
+				continue
+			}
+			terminated.Store(true)
+			cmd.Process.Signal(s)
+		}
+	}()
+	err := cmd.Wait()
+	signal.Stop(ch)
+	close(ch)
+	if terminated.Load() {
+		return ExitError{Code: 143}
+	}
+	var ee *exec.ExitError
+	if errors.As(err, &ee) {
+		return ExitError{Code: exitCode(ee.ProcessState)}
+	}
+	return err
+}
+
+// isTerminal reports whether fd is a terminal (TCGETS succeeds), which /dev/null, unlike a
+// ModeCharDevice test, is not.
+func isTerminal(fd uintptr) bool {
+	var t syscall.Termios
+	_, _, e := syscall.Syscall(syscall.SYS_IOCTL, fd, syscall.TCGETS, uintptr(unsafe.Pointer(&t)))
+	return e == 0
+}

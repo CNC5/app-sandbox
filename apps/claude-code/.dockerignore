@@ -1,5 +1,5 @@
-# The build downloads everything it needs; the credential helper and the status
-# line script are the only things it takes from the context.
+# The build downloads everything it needs; the Go sources of the credential
+# helper and the status line are the only things it takes from the context.
 *
-!git-credential-netrc-ro
-!claude-sandbox-statusline
+!helpers
+!helpers/**

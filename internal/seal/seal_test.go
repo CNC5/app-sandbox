@@ -1,0 +1,102 @@
+package seal
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestMatches(t *testing.T) {
+	for _, c := range []struct {
+		ip, entry string
+		want      bool
+	}{
+		{"203.0.113.7", "203.0.113.7", true},
+		{"203.0.113.7", "203.0.113.8", false},
+		{"203.0.113.7", "203.0.113.0/24", true},
+		{"203.0.114.7", "203.0.113.0/24", false},
+		{"203.0.113.7", "0.0.0.0/0", true},
+		{"203.0.113.7", "203.0.113.7/32", true},
+		{"203.0.113.7", "203.0.113.0/33", false},
+		{"203.0.113.7", "203.0.113.0/+24", false},
+		{"203.0.113.7", "203.0.113.0/", false},
+		{"2001:db8::1", "2001:db8::/32", false},
+		{"2001:db8::1", "2001:db8::1", true},
+		{"256.0.0.1", "0.0.0.0/0", false},
+	} {
+		if got := Matches(c.ip, c.entry); got != c.want {
+			t.Errorf("Matches(%q, %q) = %v, want %v", c.ip, c.entry, got, c.want)
+		}
+	}
+}
+
+func TestLoadAllowed(t *testing.T) {
+	got, err := LoadAllowed(" 1.2.3.4 = New York , ,10.0.0.0/8=Berlin", "")
+	if err != nil || len(got) != 2 || got[0] != (Allowed{"1.2.3.4", "New York"}) || got[1] != (Allowed{"10.0.0.0/8", "Berlin"}) {
+		t.Fatalf("env list: %v %v", got, err)
+	}
+	if _, err := LoadAllowed("1.2.3.4", ""); err == nil || !strings.Contains(err.Error(), "not in ip=city form") {
+		t.Errorf("missing = accepted: %v", err)
+	}
+	if _, err := LoadAllowed("1.2.3.4= ", ""); err == nil {
+		t.Errorf("empty city accepted")
+	}
+	f := filepath.Join(t.TempDir(), "allowed-ips")
+	os.WriteFile(f, []byte("# home\n1.2.3.4=Paris # office\n\n   \n5.6.7.8=Rome"), 0o600)
+	got, err = LoadAllowed("", f)
+	if err != nil || len(got) != 2 || got[0].City != "Paris" || got[1].City != "Rome" {
+		t.Fatalf("file: %v %v", got, err)
+	}
+	if _, err := LoadAllowed("", filepath.Join(t.TempDir(), "none")); err == nil || !strings.Contains(err.Error(), "no allowed IPs are configured") {
+		t.Errorf("empty allowlist: %v", err)
+	}
+}
+
+func TestMatchExit(t *testing.T) {
+	allowed := []Allowed{{"203.0.113.0/24", "New York"}}
+	ok := `{"status":"success","query":"203.0.113.9","city":"new york","timezone":"America/New_York"}`
+	e, _, err := matchExit(ok, "n", allowed)
+	if err != nil || e != (Exit{"203.0.113.9", "new york", "America/New_York"}) {
+		t.Fatalf("ok reply: %v %v", e, err)
+	}
+	for body, wantErr := range map[string]string{
+		`{"status":"fail","message":"reserved range"}`: "did not report success",
+		`not json`:             "did not report success",
+		`{"status":"success"}`: "no address",
+		`{"status":"success","query":"198.51.100.1","city":"Paris"}`:                         "(Paris) is not in the allowed list",
+		`{"status":"success","query":"198.51.100.1"}`:                                        "(unknown city)",
+		`{"status":"success","query":"203.0.113.9","city":"Boston"}`:                         "geolocates to 'Boston', expected 'New York'",
+		`{"status":"success","query":"203.0.113.9","city":"New York","timezone":"UTC"}`:      "no usable timezone for 'New York' (got 'UTC')",
+		`{"status":"success","query":"203.0.113.9","city":"New York","timezone":"../etc/x"}`: "no usable timezone",
+	} {
+		if _, _, err := matchExit(body, "n", allowed); err == nil || !strings.Contains(err.Error(), wantErr) {
+			t.Errorf("%s: got %v, want %q", body, err, wantErr)
+		}
+	}
+}
+
+func TestPickSubnet(t *testing.T) {
+	one := []bridgeAddr{{"10.9.0.0/24", "10.9.0.1"}}
+	two := []bridgeAddr{{"10.9.0.0/24", "10.9.0.1"}, {"192.168.5.0/24", "192.168.5.1"}}
+	for _, c := range []struct {
+		name     string
+		b        Bridge
+		addrs    []bridgeAddr
+		want, gw string
+		err      bool
+	}{
+		{"none", Bridge{}, nil, "", "", false},
+		{"one", Bridge{}, one, "10.9.0.0/24", "10.9.0.1", false},
+		{"two", Bridge{Name: "br"}, two, "", "", true},
+		{"two with range", Bridge{IPRange: "192.168.5.128/25"}, two, "192.168.5.0/24", "192.168.5.1", false},
+		{"two with foreign range", Bridge{IPRange: "172.16.0.0/25"}, two, "", "", true},
+		{"override", Bridge{Subnet: "192.168.5.0/24"}, two, "192.168.5.0/24", "192.168.5.1", false},
+		{"override no match", Bridge{Subnet: "172.16.0.0/16"}, two, "172.16.0.0/16", "", false},
+	} {
+		want, gw, err := c.b.pickSubnet(c.addrs)
+		if want != c.want || gw != c.gw || (err != nil) != c.err {
+			t.Errorf("%s: got %q %q %v", c.name, want, gw, err)
+		}
+	}
+}

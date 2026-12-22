@@ -18,10 +18,17 @@ Run Claude Code inside a throwaway Docker container, without it feeling like one
 
 ## Install
 
+The launcher is a Go program (Go 1.27 or later, no dependencies beyond the standard library). Build
+it inside the checkout: it finds each app's `Dockerfile` in `apps/` next to the binary, so link it
+rather than copying or `go install`ing it.
+
 ```sh
 git clone <this repo> ~/Documents/code/claude-sandbox   # or just have the directory
+cd ~/Documents/code/claude-sandbox && go build -o sandbox ./cmd/sandbox
 ln -s ~/Documents/code/claude-sandbox/sandbox ~/.local/bin/sandbox
 ```
+
+Rebuild it after pulling changes to the launcher (`go build -o sandbox ./cmd/sandbox` again).
 
 The first run builds the image automatically (a few minutes — it downloads ~600MB of toolchains).
 You can also build it explicitly:
@@ -368,8 +375,8 @@ unit — `sandbox claude-code --build` pulls the current release.
 ## Profiles
 
 Every app keeps its persistent config in a named profile, `--profile NAME` (default `default`, or
-`$CLAUDE_SANDBOX_PROFILE`). A profile is a directory holding the config entries the app declares in
-`APP_PROFILE`, each bind-mounted read-write at the same path under the container's home:
+`$CLAUDE_SANDBOX_PROFILE`). A profile is a directory holding the config entries the app declares
+(its `Profile()`), each bind-mounted read-write at the same path under the container's home:
 
 | App | Entries |
 |---|---|
@@ -402,9 +409,13 @@ sandbox firefox --profile work --rebind     # accept the current exit city
 ## Other apps: `sandbox <app>`
 
 The seal — host bridge, exit-IP/city allowlist, `TZ` from the exit city, `--pids-limit` — lives in
-`sandbox` and `lib/seal.sh`, and profiles in `lib/profile.sh`; both are the same for every app. An app
-is a directory under `apps/` (`app.sh`, optional `validate.sh`, `prepare.sh`, a `Dockerfile`). The
-contract is documented at the top of `sandbox`.
+`internal/launcher` and `internal/seal`, and profiles in `internal/profile`; both are the same for
+every app. An app is an implementation of `launcher.App` (`internal/apps/<name>/`), registered in
+`internal/apps/apps.go`, plus a directory `apps/<name>/` holding its `Dockerfile` and any files it
+mounts. The contract is documented on `launcher.App` in `internal/launcher/launcher.go`.
+
+`go test ./...` runs the launcher's tests; the in-image helpers are a module of their own,
+`apps/claude-code/helpers` (`cd apps/claude-code/helpers && go test ./...`).
 
 ### Firefox
 

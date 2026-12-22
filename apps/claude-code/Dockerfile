@@ -3,7 +3,17 @@
 # Build with the calling user's ids so files written into bind-mounted projects
 # stay owned by that user on the host:
 #   docker build --build-arg UID=$(id -u) --build-arg GID=$(id -g) -t claude-sandbox:latest .
-# The `claude-sandbox` launcher does this for you.
+# The `sandbox` launcher does this for you.
+
+ARG GO_VERSION=1.27.1
+
+# --- helpers ---------------------------------------------------------------
+# The credential helper and the status line are Go programs (helpers/), built
+# here so that neither the source nor a second toolchain ends up in the image.
+FROM golang:${GO_VERSION}-trixie AS helpers
+WORKDIR /src
+COPY helpers/ ./
+RUN CGO_ENABLED=0 go build -trimpath -o /out/ ./...
 
 FROM debian:trixie-slim
 
@@ -11,7 +21,7 @@ ARG UID=1000
 ARG GID=1000
 ARG CLAUDE_VERSION=stable
 ARG NODE_VERSION=24.21.0
-ARG GO_VERSION=1.27.1
+ARG GO_VERSION
 
 ENV DEBIAN_FRONTEND=noninteractive
 
@@ -250,7 +260,7 @@ RUN set -eux; \
     echo "${version}" > /etc/claude-code-version
 
 # --- read-only git credentials ---------------------------------------------
-# `claude-sandbox --git-ro` mounts a netrc holding a read-only forge token at
+# `sandbox claude-code --git-ro` mounts a netrc holding a read-only forge token at
 # ~/.netrc. Go finds that by itself (GOAUTH defaults to netrc); git needs a
 # helper, and Debian's contrib/credential/netrc directory is empty, so ship one.
 #
@@ -258,9 +268,8 @@ RUN set -eux; \
 # netrc mounted the helper finds nothing and git falls through to the helpers
 # named by a mounted ~/.gitconfig, which is the existing default-sandbox
 # behaviour. `git config --system` appends, leaving the git-lfs filters alone.
-COPY git-credential-netrc-ro /usr/local/bin/git-credential-netrc-ro
+COPY --from=helpers /out/git-credential-netrc-ro /usr/local/bin/git-credential-netrc-ro
 RUN set -eux; \
-    chmod 0755 /usr/local/bin/git-credential-netrc-ro; \
     git config --system credential.helper netrc-ro; \
     git config --system --get credential.helper; \
     printf 'protocol=https\nhost=example.invalid\n\n' \
@@ -269,9 +278,8 @@ RUN set -eux; \
 # --- status line -----------------------------------------------------------
 # Shows the launch configuration (--git, --git-ro, --containers, ...) under the
 # prompt. The launcher enables it per run with `claude --settings`.
-COPY claude-sandbox-statusline /usr/local/bin/claude-sandbox-statusline
+COPY --from=helpers /out/claude-sandbox-statusline /usr/local/bin/claude-sandbox-statusline
 RUN set -eux; \
-    chmod 0755 /usr/local/bin/claude-sandbox-statusline; \
     echo '{}' | CLAUDE_SANDBOX_FLAGS='git-ro containers' claude-sandbox-statusline
 
 # --- user ------------------------------------------------------------------
