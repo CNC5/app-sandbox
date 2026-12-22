@@ -24,11 +24,11 @@ rather than copying or `go install`ing it.
 
 ```sh
 git clone <this repo> ~/Documents/code/claude-sandbox   # or just have the directory
-cd ~/Documents/code/claude-sandbox && go build -o sandbox ./cmd/sandbox
+make -C ~/Documents/code/claude-sandbox                 # builds ./sandbox
 ln -s ~/Documents/code/claude-sandbox/sandbox ~/.local/bin/sandbox
 ```
 
-Rebuild it after pulling changes to the launcher (`go build -o sandbox ./cmd/sandbox` again).
+Run `make` again after pulling changes to the launcher; `make test` runs the tests.
 
 The first run builds the image automatically (a few minutes — it downloads ~600MB of toolchains).
 You can also build it explicitly:
