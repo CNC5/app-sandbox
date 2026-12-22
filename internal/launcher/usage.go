@@ -1,12 +1,22 @@
 package launcher
 
-import "fmt"
+import (
+	"fmt"
+
+	"claude-sandbox/internal/profile"
+)
 
 // CoreOptions is the --help block for the options every app has.
 func (c *Core) CoreOptions() string {
 	return fmt.Sprintf(`      --profile NAME      Use profile NAME (default: %s), kept in
                           $STATE_ROOT/profiles/%s/NAME and mounted
                           read-write. It holds %s.
+                          Also accepted before the app's name. The name is
+                          shared by every app: its bridge and allowed exits
+                          come from %s
+                          (keys bridge, bridge-subnet, bridge-ip-range,
+                          bridge-gateway-mode, allow = ip=city), below flags
+                          and the environment.
       --rebind            A profile is bound to the exit city of its first run
                           and refused from any other. Re-bind it to this one.
       --list-profiles     List this app's profiles and their cities, and exit.
@@ -30,7 +40,7 @@ func (c *Core) CoreOptions() string {
       --no-run            With --build: build only, do not run.
       --docker-arg ARG    Extra raw argument for 'docker run'. Repeatable.
   -h, --help              This help.
-`, c.ProfileName, c.App, c.Profiles.Describe(), c.Bridge, c.Image)
+`, c.ProfileName, c.App, c.Profiles.Describe(), profile.ConfigPath(ConfigDir(), "NAME"), c.Bridge, c.Image)
 }
 
 // CoreEnv is the --help block for the environment every app reads.

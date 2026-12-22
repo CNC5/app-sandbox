@@ -79,9 +79,10 @@ type Core struct {
 	ExitCity       string
 	ExitTZ         string // timezone of the exit city, becomes TZ in the sandbox
 
-	ProfileName string
-	ProfileDir  string
-	Profiles    *profile.Store
+	ProfileName   string
+	ProfileDir    string
+	Profiles      *profile.Store
+	ProfileConfig profile.Config // the name's network settings, below flags and env
 
 	HostUID, HostGID int
 	DockerExtra      []string
@@ -90,6 +91,10 @@ type Core struct {
 
 	doBuild, runAfterBuild, useBridge, rebind, listProfiles bool
 	envFlags                                                []string // the user's -e flags
+
+	// Which settings a flag or the environment gave; the profile config fills only the others.
+	// profileFlag: the top-level --profile was given.
+	profileFlag, bridgeSet, subnetSet, ipRangeSet, gwModeSet, allowedSet bool
 }
 
 // Run is what an app's Prepare fills in for the final `docker run`.
@@ -160,6 +165,18 @@ func envOr(key, def string) string {
 		return v
 	}
 	return def
+}
+
+func orDefault(s, d string) string {
+	if s == "" {
+		return d
+	}
+	return s
+}
+
+// StateRoot is $XDG_DATA_HOME/claude-sandbox.
+func StateRoot() string {
+	return filepath.Join(envOr("XDG_DATA_HOME", filepath.Join(os.Getenv("HOME"), ".local", "share")), "claude-sandbox")
 }
 
 // ConfigDir is $XDG_CONFIG_HOME/claude-sandbox.

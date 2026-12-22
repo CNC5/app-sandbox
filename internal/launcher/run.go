@@ -21,17 +21,18 @@ import (
 
 // NewCore sets the defaults, from the environment, for app name in appDir.
 func NewCore(name, appDir string) *Core {
-	gwMode, set := os.LookupEnv("CLAUDE_SANDBOX_BRIDGE_GATEWAY_MODE")
-	if !set {
+	gwMode, gwSet := os.LookupEnv("CLAUDE_SANDBOX_BRIDGE_GATEWAY_MODE")
+	if !gwSet {
 		// Docker (27+) drops packets addressed to a container unless they arrive on its own
 		// bridge, which kills replies routed in from the bridge's egress. "routed" turns that
 		// off; "" leaves docker's default.
 		gwMode = "routed"
 	}
+	_, allowedFileSet := os.LookupEnv("CLAUDE_SANDBOX_ALLOWED_IPS_FILE")
 	return &Core{
 		App:               name,
 		AppDir:            appDir,
-		StateRoot:         filepath.Join(envOr("XDG_DATA_HOME", filepath.Join(os.Getenv("HOME"), ".local", "share")), "claude-sandbox"),
+		StateRoot:         StateRoot(),
 		Net:               os.Getenv("CLAUDE_SANDBOX_NET"),
 		Bridge:            envOr("CLAUDE_SANDBOX_BRIDGE", "br-sandbox"),
 		BridgeSubnet:      os.Getenv("CLAUDE_SANDBOX_BRIDGE_SUBNET"),
@@ -45,7 +46,85 @@ func NewCore(name, appDir string) *Core {
 		runAfterBuild:     true,
 		HostUID:           os.Getuid(),
 		HostGID:           os.Getgid(),
+		bridgeSet:         os.Getenv("CLAUDE_SANDBOX_BRIDGE") != "",
+		subnetSet:         os.Getenv("CLAUDE_SANDBOX_BRIDGE_SUBNET") != "",
+		ipRangeSet:        os.Getenv("CLAUDE_SANDBOX_BRIDGE_IP_RANGE") != "",
+		gwModeSet:         gwSet,
+		allowedSet:        os.Getenv("CLAUDE_SANDBOX_ALLOWED_IPS") != "" || allowedFileSet,
 	}
+}
+
+// SetProfile is the top-level --profile, given before the app's name. It wins over the
+// environment, like any flag; the app-level --profile may only repeat it.
+func (c *Core) SetProfile(name string) {
+	c.ProfileName = name
+	c.profileFlag = true
+}
+
+// resolveNetwork fills in, from the profile's config, every network setting that neither a flag
+// nor the environment gave.
+func (c *Core) resolveNetwork(cfg profile.Config) {
+	for _, f := range []struct {
+		set bool
+		v   *string
+		dst *string
+	}{
+		{c.bridgeSet, cfg.Bridge, &c.Bridge},
+		{c.subnetSet, cfg.BridgeSubnet, &c.BridgeSubnet},
+		{c.ipRangeSet, cfg.BridgeIPRange, &c.BridgeIPRange},
+		{c.gwModeSet, cfg.BridgeGatewayMode, &c.BridgeGatewayMode},
+	} {
+		if !f.set && f.v != nil {
+			*f.dst = *f.v
+		}
+	}
+	c.ProfileConfig = cfg
+}
+
+// describeProfileConfig says what the profile's config set, and which of it a flag or the
+// environment overrode.
+func (c *Core) describeProfileConfig() string {
+	cfg := c.ProfileConfig
+	var parts []string
+	for _, f := range []struct {
+		name string
+		set  bool
+		v    *string
+	}{
+		{"bridge", c.bridgeSet, cfg.Bridge},
+		{"bridge-subnet", c.subnetSet, cfg.BridgeSubnet},
+		{"bridge-ip-range", c.ipRangeSet, cfg.BridgeIPRange},
+		{"bridge-gateway-mode", c.gwModeSet, cfg.BridgeGatewayMode},
+	} {
+		if f.v == nil {
+			continue
+		}
+		p := f.name + " " + orDefault(*f.v, "(docker default)")
+		if f.set {
+			p += " (overridden)"
+		}
+		parts = append(parts, p)
+	}
+	if n := len(cfg.Allowed); n > 0 {
+		p := fmt.Sprintf("%d allowed exits", n)
+		if c.allowedSet {
+			p += " (overridden by $CLAUDE_SANDBOX_ALLOWED_IPS*)"
+		}
+		parts = append(parts, p)
+	}
+	if len(parts) == 0 {
+		return "no settings"
+	}
+	return strings.Join(parts, ", ")
+}
+
+// allowed is the exit allowlist: $CLAUDE_SANDBOX_ALLOWED_IPS or an explicit
+// $CLAUDE_SANDBOX_ALLOWED_IPS_FILE, else the profile's allow entries, else the default file.
+func (c *Core) allowed() ([]seal.Allowed, error) {
+	if !c.allowedSet && len(c.ProfileConfig.Allowed) > 0 {
+		return c.ProfileConfig.Allowed, nil
+	}
+	return seal.LoadAllowed(c.AllowedIPs, ExpandTilde(c.AllowedIPsFile))
 }
 
 // User is the --user value for every container: the caller's uid:gid.
@@ -55,7 +134,7 @@ func (c *Core) User() string { return fmt.Sprintf("%d:%d", c.HostUID, c.HostGID)
 // or when the container ran as a child; otherwise it execs docker.
 func Main(c *Core, app App, args []string) error {
 	c.Image = app.DefaultImage()
-	c.Profiles = profile.New(c.StateRoot, c.App, app.Profile())
+	c.Profiles = profile.New(c.StateRoot, ConfigDir(), c.App, app.Profile())
 	r := &Run{}
 	defer r.cleanup()
 	stopSignals := cleanupOnSignal(r)
@@ -63,6 +142,22 @@ func Main(c *Core, app App, args []string) error {
 
 	if err := c.parse(app, args); err != nil {
 		return err
+	}
+	if c.listProfiles {
+		c.Profiles.List(os.Stdout)
+		return ErrDone
+	}
+	// Before the name becomes a path under the config dir.
+	if !ids.IsPlausibleID(c.ProfileName) {
+		return fmt.Errorf("not a usable profile name: %s", c.ProfileName)
+	}
+	cfg, err := profile.LoadConfig(ConfigDir(), c.ProfileName)
+	if err != nil {
+		return err
+	}
+	c.resolveNetwork(cfg)
+	if cfg.Path != "" {
+		msg.Info("profile %s: %s (%s)", c.ProfileName, c.describeProfileConfig(), cfg.Path)
 	}
 
 	// The default network is the host bridge. An explicit --net / $CLAUDE_SANDBOX_NET takes its
@@ -76,13 +171,6 @@ func Main(c *Core, app App, args []string) error {
 		}
 	}
 
-	if c.listProfiles {
-		c.Profiles.List(os.Stdout)
-		return ErrDone
-	}
-	if !ids.IsPlausibleID(c.ProfileName) {
-		return fmt.Errorf("not a usable profile name: %s", c.ProfileName)
-	}
 	if err := app.Validate(c); err != nil {
 		return err
 	}
@@ -136,7 +224,7 @@ func Main(c *Core, app App, args []string) error {
 		if c.Net == "none" {
 			msg.Warn("--net none: no exit to check, skipping the exit-IP check")
 		} else {
-			allowed, err := seal.LoadAllowed(c.AllowedIPs, ExpandTilde(c.AllowedIPsFile))
+			allowed, err := c.allowed()
 			if err != nil {
 				return err
 			}

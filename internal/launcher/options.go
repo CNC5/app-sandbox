@@ -72,22 +72,31 @@ func (c *Core) parse(app App, args []string) error {
 func (c *Core) parseValue(args []string) (int, bool, error) {
 	for _, o := range []struct {
 		names []string
-		set   func(string)
+		set   func(string) error
 	}{
-		{[]string{"--profile"}, func(v string) { c.ProfileName = v }},
-		{[]string{"-e", "--env"}, func(v string) { c.envFlags = append(c.envFlags, "-e", v) }},
-		{[]string{"--net"}, func(v string) { c.Net = v }},
-		{[]string{"--bridge"}, func(v string) { c.Bridge = v }},
-		{[]string{"--image"}, func(v string) { c.Image = v }},
-		{[]string{"--docker-arg"}, func(v string) { c.DockerExtra = append(c.DockerExtra, v) }},
+		{[]string{"--profile"}, c.setAppProfile},
+		{[]string{"-e", "--env"}, func(v string) error { c.envFlags = append(c.envFlags, "-e", v); return nil }},
+		{[]string{"--net"}, func(v string) error { c.Net = v; return nil }},
+		{[]string{"--bridge"}, func(v string) error { c.Bridge, c.bridgeSet = v, true; return nil }},
+		{[]string{"--image"}, func(v string) error { c.Image = v; return nil }},
+		{[]string{"--docker-arg"}, func(v string) error { c.DockerExtra = append(c.DockerExtra, v); return nil }},
 	} {
 		v, n, ok, err := TakeValue(args, o.names...)
 		if err != nil || ok {
 			if ok && err == nil {
-				o.set(v)
+				err = o.set(v)
 			}
 			return n, ok, err
 		}
 	}
 	return 0, false, nil
+}
+
+// setAppProfile is the app-level --profile. With a top-level one given too, it may only repeat it.
+func (c *Core) setAppProfile(v string) error {
+	if c.profileFlag && v != c.ProfileName {
+		return fmt.Errorf("--profile given twice (%s before the app, %s after it)", c.ProfileName, v)
+	}
+	c.ProfileName = v
+	return nil
 }

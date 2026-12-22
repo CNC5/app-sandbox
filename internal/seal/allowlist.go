@@ -17,7 +17,8 @@ type Allowed struct {
 	City  string
 }
 
-func parseAllowed(ent string) (Allowed, error) {
+// ParseAllowed parses one ip=city entry.
+func ParseAllowed(ent string) (Allowed, error) {
 	bad := fmt.Errorf("allowed IPs: '%s' is not in ip=city form", ent)
 	k, v, found := strings.Cut(ent, "=")
 	if !found {
@@ -44,7 +45,7 @@ func blank(s string) bool { return strings.TrimSpace(s) == "" }
 func LoadAllowed(list, file string) ([]Allowed, error) {
 	var out []Allowed
 	add := func(e string) error {
-		a, err := parseAllowed(e)
+		a, err := ParseAllowed(e)
 		if err == nil {
 			out = append(out, a)
 		}

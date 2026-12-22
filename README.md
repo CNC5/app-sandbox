@@ -66,9 +66,9 @@ flag works. Use `--` to stop launcher parsing explicitly.
 |---|---|
 | `-m, --mount DIR[:NAME]` | Also mount `DIR` at `/projects/NAME` (default `NAME` = basename). Repeatable. Each extra mount is passed to Claude as `--add-dir`. |
 | `-w, --workdir NAME` | Name for the `$PWD` mount (default: basename of `$PWD`). |
-| `--profile NAME` | Use [profile](#profiles) `NAME` (default `default`): its own login, settings and history. Every app has this. |
+| `--profile NAME` | Use [profile](#profiles) `NAME` (default `default`): its own login, settings and history, and its own bridge and allowed exits if [configured](#per-profile-network). Every app has this; it may also come before the app's name, `sandbox --profile work claude-code`. |
 | `--rebind` | Accept the current exit city for a profile bound to another. |
-| `--list-profiles` | List profiles and their bound cities and exit. |
+| `--list-profiles` | List profiles, their bridges and bound cities and exit. Before the app's name (`sandbox --list-profiles`), across every app. |
 | `--git` | Forward `$SSH_AUTH_SOCK`, letting the sandbox reach git remotes, plus the `--git-ro` netrc if one exists. Off by default — see [No remote writes by default](#no-remote-writes-by-default). |
 | `--git-ro[=FILE]` | Forward a netrc holding a token you scoped to reads on the forge instead: fetch, `go mod download` and `uv sync` work, push is refused. See [Reads without writes](#reads-without-writes). |
 | `--ssh-hosts H[,H...]` | Make ssh hosts usable in the sandbox. Each is resolved with `ssh -G` on the host (HostName, User, Port) into a generated minimal ssh config. Identity files that exist are loaded into a dedicated `ssh-agent` holding only those keys and its socket is forwarded; the key files are never mounted. Shown in the status line as `ssh(hosts)` and, when keys were loaded, `identities(paths)`. Repeatable; not combinable with `--git`. |
@@ -76,9 +76,9 @@ flag works. Use `--` to stop launcher parsing explicitly.
 | `--shell` | Start `bash -l` instead of `claude`. |
 | `-e, --env VAR[=VALUE]` | Pass an environment variable through. Repeatable. |
 | `--net MODE` | Docker network mode (`none` for an offline container). Replaces the host bridge below. |
-| `--bridge NAME` | Host bridge interface to attach to (default `br-sandbox`, `CLAUDE_SANDBOX_BRIDGE`). The launcher creates a non-masquerading docker network on it if missing, adopting the bridge's own IPv4 subnet (if it has several addresses, `CLAUDE_SANDBOX_BRIDGE_IP_RANGE` or the override picks one; override: `CLAUDE_SANDBOX_BRIDGE_SUBNET`) with the bridge address as gateway, sets `gateway_mode_ipv4=routed` (`CLAUDE_SANDBOX_BRIDGE_GATEWAY_MODE`; without it docker drops replies routed in from the egress), and refuses an existing network whose subnet or mode differs; the bridge is expected to route to an egress interface itself. On by default. |
+| `--bridge NAME` | Host bridge interface to attach to (default `br-sandbox`, `CLAUDE_SANDBOX_BRIDGE`). The launcher creates a non-masquerading docker network on it if missing, adopting the bridge's own IPv4 subnet (if it has several addresses, `CLAUDE_SANDBOX_BRIDGE_IP_RANGE` or the override picks one; override: `CLAUDE_SANDBOX_BRIDGE_SUBNET`) with the bridge address as gateway (a [profile](#per-profile-network) can name its own bridge and these settings), sets `gateway_mode_ipv4=routed` (`CLAUDE_SANDBOX_BRIDGE_GATEWAY_MODE`; without it docker drops replies routed in from the egress), and refuses an existing network whose subnet or mode differs; the bridge is expected to route to an egress interface itself. On by default. |
 | `--no-bridge` | Use docker's own default bridge network instead. |
-| `--no-ip-check` | Skip the exit-IP check. By default the launcher asks `ip-api.com` from a throwaway container on the sandbox network and refuses to start unless the exit IP is in the allowlist and geolocates to the city listed for it (`CLAUDE_SANDBOX_ALLOWED_IPS`, comma separated `ip=city`, or `~/.config/claude-sandbox/allowed-ips`, one `ip=city` per line, IP or IPv4 CIDR; fails closed if empty). A mismatch prints the actual city. On success `TZ` is set to the exit city's timezone; a missing or unknown zone also refuses to start. Skipped under `--net none`. |
+| `--no-ip-check` | Skip the exit-IP check. By default the launcher asks `ip-api.com` from a throwaway container on the sandbox network and refuses to start unless the exit IP is in the allowlist and geolocates to the city listed for it (`CLAUDE_SANDBOX_ALLOWED_IPS`, comma separated `ip=city`, else the profile's `allow` entries, else `~/.config/claude-sandbox/allowed-ips`, one `ip=city` per line, IP or IPv4 CIDR; fails closed if empty). A mismatch prints the actual city. On success `TZ` is set to the exit city's timezone; a missing or unknown zone also refuses to start. Skipped under `--net none`. |
 | `--image TAG` | Image to use (default `claude-sandbox:latest`). |
 | `--build` | (Re)build the image first — this is how you update Claude Code. |
 | `--no-run` | With `--build`: build only. |
@@ -101,6 +101,7 @@ Also read from the environment: `CLAUDE_SANDBOX_IMAGE`, `CLAUDE_SANDBOX_NET`,
 `CLAUDE_SANDBOX_PROFILE`, `CLAUDE_SANDBOX_INSTANCE_ROOT`,
 `CLAUDE_SANDBOX_NETRC`, `CLAUDE_SANDBOX_BRIDGE`, `CLAUDE_SANDBOX_BRIDGE_SUBNET`,
 `CLAUDE_SANDBOX_BRIDGE_IP_RANGE`, `CLAUDE_SANDBOX_BRIDGE_GATEWAY_MODE`, `CLAUDE_SANDBOX_ALLOWED_IPS`, `CLAUDE_SANDBOX_ALLOWED_IPS_FILE`.
+Each of them wins over the profile's [config](#per-profile-network); a flag wins over each of them.
 
 ### Mounting extra directories
 
@@ -383,20 +384,27 @@ Every app keeps its persistent config in a named profile, `--profile NAME` (defa
 | `claude-code` | `~/.claude/`, `~/.claude.json` (login, settings, plugins, session and prompt history) |
 | `firefox` | `~/profile/` (the Firefox profile) |
 
+A profile *name* is shared by every app: `work` is one network identity, whose bridge, allowed
+exits and bound city apply to `claude-code` and `firefox` alike, while each app keeps its own data.
+
 ```
 ~/.local/share/claude-sandbox/profiles/<app>/<name>/   # the entries; created mode 700 on first use
-~/.local/share/claude-sandbox/bindings/<app>/<name>    # the exit city it is bound to
+~/.local/share/claude-sandbox/bindings/<name>.city     # the exit city it is bound to, for every app
+~/.config/claude-sandbox/profiles/<name>.conf          # its bridge and allowed exits (optional)
 ```
 
 ```sh
-sandbox claude-code --profile work          # a second login and history, next to the default one
-sandbox firefox --list-profiles             # names and bound cities
+sandbox --profile work claude-code          # a second login and history, next to the default one
+sandbox claude-code --profile work          # the same
+sandbox --list-profiles                     # every name: bridge, bound city, apps with data
 sandbox firefox --profile work --rebind     # accept the current exit city
 ```
 
-- **A profile is bound to the exit city of its first run** and refused from any other city until
-  `--rebind`. The record lives outside the profile, so the sandbox cannot rewrite it. The binding is
-  written last, so a run refused for any other reason never binds a profile.
+- **A profile is bound to the exit city of its first run**, by whichever app, and refused from any
+  other city until `--rebind`. The record lives outside the profile, so the sandbox cannot rewrite
+  it. The binding is written last, so a run refused for any other reason never binds a profile.
+  Per-app records from before names were shared (`bindings/<app>/<name>`) are still honoured; the
+  first run that matches one copies it to the shared record, after which the shared one decides.
 - A bound profile is also refused when no exit city was checked (`--no-ip-check`, or `--net` with
   the check off), except under `--net none`, where nothing can leave. A profile used without a
   check stays unbound until its first checked run.
@@ -405,6 +413,31 @@ sandbox firefox --profile work --rebind     # accept the current exit city
   a `--shell` next to a running session works.
 - Profiles start empty; nothing is migrated from the earlier `claude/`, `claude.json` and
   `firefox/` directories under `~/.local/share/claude-sandbox/`.
+
+### Per-profile network
+
+So that `--profile` is the only argument a run needs, a profile can carry its own bridge and
+allowlist in `~/.config/claude-sandbox/profiles/<name>.conf`:
+
+```
+# ~/.config/claude-sandbox/profiles/work.conf
+bridge = br-nyc                     # like --bridge
+bridge-subnet = 10.20.0.0/24        # like CLAUDE_SANDBOX_BRIDGE_SUBNET (optional)
+bridge-ip-range = 10.20.0.128/25    # like CLAUDE_SANDBOX_BRIDGE_IP_RANGE (optional)
+bridge-gateway-mode = routed        # like CLAUDE_SANDBOX_BRIDGE_GATEWAY_MODE; empty = docker's default
+allow = 203.0.113.0/24=New York     # repeatable; replaces the global allowlist for this profile
+allow = 198.51.100.7=Newark
+```
+
+- Precedence, highest first: flags (`--bridge`, `--net`, `--no-bridge`, `--no-ip-check`), then the
+  environment (`CLAUDE_SANDBOX_BRIDGE*`, `CLAUDE_SANDBOX_ALLOWED_IPS`, an explicit
+  `CLAUDE_SANDBOX_ALLOWED_IPS_FILE`, `CLAUDE_SANDBOX_NET`), then this file, then the defaults. The
+  launcher prints what the file set, and marks what was overridden.
+- Each bridge gets its own docker network, `claude-sandbox-<bridge>`, created as described under
+  `--bridge`.
+- The file is on the host and never mounted, so the sandbox cannot loosen its own seal. For the same
+  reason it fails closed: an unknown key, a malformed `allow`, a key given twice or a file writable
+  by group or others stops the run. No file means no overrides.
 
 ## Other apps: `sandbox <app>`
 
