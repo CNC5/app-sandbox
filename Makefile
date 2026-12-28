@@ -1,12 +1,14 @@
 # apps/ is embedded in the launcher (as a tar, see internal/assets), so the binary runs from anywhere.
 # CGO is off, so it is statically linked as well.
-GO_SOURCES := go.mod $(shell find cmd internal -name '*.go' -not -name '*_test.go')
 APPS_TAR := internal/assets/apps.tar
 
 .PHONY: build
 build: app-sandbox
 
-app-sandbox: $(GO_SOURCES) $(APPS_TAR)
+# Always built: make's mtimes miss what go build sees (go.sum, deleted files, a checkout of older
+# files), and go's own cache makes an up-to-date build cheap.
+.PHONY: app-sandbox
+app-sandbox: $(APPS_TAR)
 	CGO_ENABLED=0 go build -trimpath -o $@ ./cmd/sandbox
 
 # Reproducible, so the unpacked version (a hash of it) changes only with the contents.
