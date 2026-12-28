@@ -1,11 +1,27 @@
 # Claude Code sandbox image.
 #
-# Build with the calling user's ids so files written into bind-mounted projects
-# stay owned by that user on the host:
-#   docker build --build-arg UID=$(id -u) --build-arg GID=$(id -g) -t app-sandbox-claude-code:latest .
+# One image serves every user: it has no user of its own. The launcher runs it
+# with --user set to the caller's uid:gid, so files written into bind-mounted
+# projects stay theirs, and mounts a generated /etc/passwd and /etc/group naming
+# that uid `sandbox`, with home /home/sandbox.
+#   docker build -t app-sandbox-claude-code:latest .
 # The `sandbox` launcher does this for you.
+#
+# One step per layer, so a failed build resumes at the step that failed rather
+# than at the start of a long script: every download, every apt group, every
+# install is its own RUN. Each tarball is fetched in a stage of its own (they
+# build in parallel and none of them reaches the image); there a download and
+# its checksum check share a layer, so a corrupt download is never cached as a
+# checkpoint to resume from. The apt lists live in a cache mount rather than in
+# any layer, which lets every apt group run its own `apt-get update` cheaply.
+# Needs BuildKit (docker's default builder) or buildah, for TARGETARCH and the
+# cache mounts.
 
 ARG GO_VERSION=1.27.1
+ARG NODE_VERSION=24.21.0
+ARG UV_VERSION=0.12.20
+ARG GH_VERSION=2.101.0
+ARG CLAUDE_VERSION=stable
 
 # --- helpers ---------------------------------------------------------------
 # The credential helper and the status line are Go programs (helpers/), built
@@ -15,87 +31,135 @@ WORKDIR /src
 COPY helpers/ ./
 RUN CGO_ENABLED=0 go build -trimpath -o /out/ ./...
 
-FROM debian:trixie-slim
+# --- fetch: what the download stages below start from ----------------------
+FROM debian:trixie-slim AS fetch
+ARG TARGETARCH
+RUN case "${TARGETARCH}" in \
+      amd64|arm64) ;; \
+      *) echo "unsupported architecture: ${TARGETARCH}" >&2; exit 1 ;; \
+    esac
+RUN --mount=type=cache,target=/var/lib/apt/lists,sharing=locked \
+    apt-get update && apt-get install -y --no-install-recommends \
+      ca-certificates curl jq xz-utils
+WORKDIR /dl
 
-ARG UID=1000
-ARG GID=1000
-ARG CLAUDE_VERSION=stable
-ARG NODE_VERSION=24.21.0
+# --- Node.js (official tarball, current LTS) -------------------------------
+FROM fetch AS node
+ARG NODE_VERSION
+ARG TARGETARCH
+RUN case "${TARGETARCH}" in amd64) a=x64 ;; arm64) a=arm64 ;; esac; \
+    echo "node-v${NODE_VERSION}-linux-${a}.tar.xz" > name
+RUN curl -fsSL -o SHASUMS256.txt "https://nodejs.org/dist/v${NODE_VERSION}/SHASUMS256.txt"
+RUN curl -fsSL -o "$(cat name)" "https://nodejs.org/dist/v${NODE_VERSION}/$(cat name)" \
+ && grep " $(cat name)\$" SHASUMS256.txt | sha256sum -c -
+RUN mkdir /out \
+ && tar -xJf "$(cat name)" -C /out --strip-components=1 \
+      --exclude CHANGELOG.md --exclude LICENSE --exclude README.md
+
+# --- Go (official tarball) -------------------------------------------------
+FROM fetch AS go
 ARG GO_VERSION
+ARG TARGETARCH
+RUN echo "go${GO_VERSION}.linux-${TARGETARCH}.tar.gz" > name
+RUN curl -fsSL "https://go.dev/dl/?mode=json&include=all" \
+      | jq -er --arg f "$(cat name)" '[.[].files[] | select(.filename == $f)][0].sha256' > sha256
+RUN curl -fsSL -o "$(cat name)" "https://go.dev/dl/$(cat name)" \
+ && echo "$(cat sha256)  $(cat name)" | sha256sum -c -
+RUN mkdir /out && tar -xzf "$(cat name)" -C /out
+
+# --- uv (release tarball) --------------------------------------------------
+FROM fetch AS uv
+ARG UV_VERSION
+ARG TARGETARCH
+RUN case "${TARGETARCH}" in amd64) a=x86_64 ;; arm64) a=aarch64 ;; esac; \
+    echo "uv-${a}-unknown-linux-gnu" > name
+RUN curl -fsSL -o sha256 \
+      "https://github.com/astral-sh/uv/releases/download/${UV_VERSION}/$(cat name).tar.gz.sha256"
+RUN curl -fsSL -o "$(cat name).tar.gz" \
+      "https://github.com/astral-sh/uv/releases/download/${UV_VERSION}/$(cat name).tar.gz" \
+ && grep " $(cat name).tar.gz\$" sha256 | sha256sum -c -
+RUN mkdir /out && tar -xzf "$(cat name).tar.gz" -C /out --strip-components=1
+
+# --- GitHub CLI (release tarball) ------------------------------------------
+FROM fetch AS gh
+ARG GH_VERSION
+ARG TARGETARCH
+RUN echo "gh_${GH_VERSION}_linux_${TARGETARCH}" > name
+RUN curl -fsSL -o checksums.txt \
+      "https://github.com/cli/cli/releases/download/v${GH_VERSION}/gh_${GH_VERSION}_checksums.txt"
+RUN curl -fsSL -o "$(cat name).tar.gz" \
+      "https://github.com/cli/cli/releases/download/v${GH_VERSION}/$(cat name).tar.gz" \
+ && grep " $(cat name).tar.gz\$" checksums.txt | sha256sum -c -
+RUN mkdir /out && tar -xzf "$(cat name).tar.gz" -C /out --strip-components=1
+
+# --- Claude Code (native binary, checksum-verified) ------------------------
+# The official install.sh writes into $HOME, which the launcher replaces with a
+# bind mount at runtime, and it always fetches `latest`. Mirror its download
+# logic instead so the binary lands in the image at a fixed, pinnable version.
+FROM fetch AS claude
+ARG CLAUDE_VERSION
+ARG TARGETARCH
+ARG CLAUDE_RELEASES=https://downloads.claude.ai/claude-code-releases
+RUN set -eu; \
+    case "${CLAUDE_VERSION}" in \
+      stable|latest) v="$(curl -fsSL "${CLAUDE_RELEASES}/${CLAUDE_VERSION}")" ;; \
+      *) v="${CLAUDE_VERSION}" ;; \
+    esac; \
+    echo "${v}" > version
+RUN case "${TARGETARCH}" in amd64) echo linux-x64 ;; arm64) echo linux-arm64 ;; esac > platform
+RUN curl -fsSL "${CLAUDE_RELEASES}/$(cat version)/manifest.json" \
+      | jq -er --arg p "$(cat platform)" '.platforms[$p].checksum' > sha256
+RUN curl -fsSL -o claude "${CLAUDE_RELEASES}/$(cat version)/$(cat platform)/claude" \
+ && echo "$(cat sha256)  claude" | sha256sum -c - \
+ && chmod 0755 claude
+
+# --- the image -------------------------------------------------------------
+FROM debian:trixie-slim
 
 ENV DEBIAN_FRONTEND=noninteractive
 
-# --- system packages -------------------------------------------------------
-RUN apt-get update && apt-get install -y --no-install-recommends \
+# --- system packages, one apt group per layer ------------------------------
+RUN --mount=type=cache,target=/var/lib/apt/lists,sharing=locked \
+    apt-get update && apt-get install -y --no-install-recommends \
       ca-certificates curl wget gnupg \
       git git-lfs openssh-client \
       jq less nano vim-tiny procps psmisc file \
       unzip zip xz-utils zstd \
       locales tzdata \
-      ripgrep fd-find \
-      build-essential gdb cmake ninja-build pkg-config clang clangd lldb \
-      libonig-dev \
-      python3 python3-dev python3-venv python3-pip \
-      ruby-full \
- && ln -s "$(command -v fdfind)" /usr/local/bin/fd \
- && rm -rf /var/lib/apt/lists/*
+      ripgrep fd-find
+RUN ln -s "$(command -v fdfind)" /usr/local/bin/fd
 
-# --- Node.js (official tarball, current LTS) -------------------------------
-RUN set -eux; \
-    case "$(dpkg --print-architecture)" in \
-      amd64) node_arch=x64 ;; \
-      arm64) node_arch=arm64 ;; \
-      *) echo "unsupported architecture: $(dpkg --print-architecture)" >&2; exit 1 ;; \
-    esac; \
-    tarball="node-v${NODE_VERSION}-linux-${node_arch}.tar.xz"; \
-    curl -fsSL -o "/tmp/${tarball}" "https://nodejs.org/dist/v${NODE_VERSION}/${tarball}"; \
-    curl -fsSL "https://nodejs.org/dist/v${NODE_VERSION}/SHASUMS256.txt" \
-      | grep " ${tarball}\$" | sed "s|  |  /tmp/|" | sha256sum -c -; \
-    tar -xJf "/tmp/${tarball}" -C /usr/local --strip-components=1 \
-      --exclude CHANGELOG.md --exclude LICENSE --exclude README.md; \
-    rm -f "/tmp/${tarball}"; \
-    node --version; npm --version
+RUN --mount=type=cache,target=/var/lib/apt/lists,sharing=locked \
+    apt-get update && apt-get install -y --no-install-recommends \
+      build-essential gdb cmake ninja-build pkg-config clang clangd lldb
 
-# --- Go (official tarball) -------------------------------------------------
-RUN set -eux; \
-    case "$(dpkg --print-architecture)" in \
-      amd64) go_arch=amd64 ;; \
-      arm64) go_arch=arm64 ;; \
-      *) echo "unsupported architecture: $(dpkg --print-architecture)" >&2; exit 1 ;; \
-    esac; \
-    tarball="go${GO_VERSION}.linux-${go_arch}.tar.gz"; \
-    curl -fsSL -o "/tmp/${tarball}" "https://go.dev/dl/${tarball}"; \
-    curl -fsSL "https://go.dev/dl/?mode=json&include=all" \
-      | jq -er --arg f "${tarball}" '[.[].files[] | select(.filename == $f)][0].sha256' > /tmp/go.sha256; \
-    echo "$(cat /tmp/go.sha256)  /tmp/${tarball}" | sha256sum -c -; \
-    tar -xzf "/tmp/${tarball}" -C /usr/local; \
-    rm -f "/tmp/${tarball}" /tmp/go.sha256; \
-    /usr/local/go/bin/go version
+# libonig-dev is here for the Ansible block below: on arm64 onigurumacffi,
+# which ansible-navigator needs, has no wheel and builds against system
+# oniguruma.
+RUN --mount=type=cache,target=/var/lib/apt/lists,sharing=locked \
+    apt-get update && apt-get install -y --no-install-recommends \
+      python3 python3-dev python3-venv python3-pip libonig-dev
 
+RUN --mount=type=cache,target=/var/lib/apt/lists,sharing=locked \
+    apt-get update && apt-get install -y --no-install-recommends \
+      ruby-full
+
+# --- Node.js ---------------------------------------------------------------
+COPY --from=node /out/ /usr/local/
+RUN node --version && npm --version
+
+# --- Go --------------------------------------------------------------------
+COPY --from=go /out/go /usr/local/go
 ENV PATH=/usr/local/go/bin:$PATH
+RUN go version
 
 # --- uv (Python package manager; also installs the Ansible tooling) --------
 # Not in Debian, and what makes --git-ro useful to a Python project: uv reads
 # ~/.netrc for index credentials on its own, and for a git+https dependency it
 # asks the git credential helper — the netrc-ro one registered further down.
 # Neither half needs wiring up.
-ARG UV_VERSION=0.12.20
-RUN set -eux; \
-    case "$(dpkg --print-architecture)" in \
-      amd64) uv_arch=x86_64-unknown-linux-gnu ;; \
-      arm64) uv_arch=aarch64-unknown-linux-gnu ;; \
-      *) echo "unsupported architecture: $(dpkg --print-architecture)" >&2; exit 1 ;; \
-    esac; \
-    tarball="uv-${uv_arch}.tar.gz"; \
-    base="https://github.com/astral-sh/uv/releases/download/${UV_VERSION}"; \
-    curl -fsSL -o "/tmp/${tarball}" "${base}/${tarball}"; \
-    curl -fsSL "${base}/${tarball}.sha256" \
-      | grep " ${tarball}\$" | sed "s|  |  /tmp/|" | sha256sum -c -; \
-    tar -xzf "/tmp/${tarball}" -C /tmp; \
-    install -m 0755 "/tmp/uv-${uv_arch}/uv" /usr/local/bin/uv; \
-    install -m 0755 "/tmp/uv-${uv_arch}/uvx" /usr/local/bin/uvx; \
-    rm -rf "/tmp/${tarball}" "/tmp/uv-${uv_arch}"; \
-    uv --version; uvx --version
+COPY --from=uv /out/uv /out/uvx /usr/local/bin/
+RUN uv --version && uvx --version
 
 # uv hardlinks out of its cache into the venv it is building. The cache is on
 # the container filesystem and the venv is usually inside a bind-mounted
@@ -118,25 +182,21 @@ ENV UV_LINK_MODE=copy
 # prints "PATH altered ... usually a sign of broken local setup" unless every
 # path it injects looks like pipx's tool store or uv's. It is a uv tool env, so
 # let it look like one; the alternative is that warning on every lint run.
-# libonig-dev is in the apt list above for this block: on arm64 onigurumacffi,
-# which ansible-navigator needs, has no wheel and builds against system
-# oniguruma.
 ARG ANSIBLE_VERSION=14.4.0
 ARG ANSIBLE_LINT_VERSION=26.9.0
 ARG MOLECULE_VERSION=26.9.0
 ARG ANSIBLE_NAVIGATOR_VERSION=26.9.0
-RUN set -eux; \
-    uv venv --python /usr/bin/python3 /opt/uv/tools/ansible; \
-    uv pip install --no-cache --python /opt/uv/tools/ansible/bin/python \
+RUN uv venv --python /usr/bin/python3 /opt/uv/tools/ansible
+RUN uv pip install --no-cache --python /opt/uv/tools/ansible/bin/python \
       "ansible==${ANSIBLE_VERSION}" \
       "ansible-lint==${ANSIBLE_LINT_VERSION}" \
       "molecule==${MOLECULE_VERSION}" \
-      "ansible-navigator==${ANSIBLE_NAVIGATOR_VERSION}"; \
-    for bin in /opt/uv/tools/ansible/bin/ansible* \
-               /opt/uv/tools/ansible/bin/molecule \
-               /opt/uv/tools/ansible/bin/yamllint; do \
-      ln -s "${bin}" "/usr/local/bin/$(basename "${bin}")"; \
-    done; \
+      "ansible-navigator==${ANSIBLE_NAVIGATOR_VERSION}"
+RUN ln -s /opt/uv/tools/ansible/bin/ansible* \
+          /opt/uv/tools/ansible/bin/molecule \
+          /opt/uv/tools/ansible/bin/yamllint \
+          /usr/local/bin/
+RUN set -eux; \
     ansible --version; \
     ansible-galaxy collection list 2>/dev/null | grep -q community.general; \
     ansible-lint --version; molecule --version; \
@@ -154,40 +214,31 @@ ENV ANSIBLE_NAVIGATOR_EXECUTION_ENVIRONMENT=False \
 # --- GitHub CLI ------------------------------------------------------------
 # Not in Debian. Worth having: a mounted ~/.gitconfig commonly wires `gh` in as
 # a credential helper by absolute path, so /usr/bin/gh is symlinked too.
-ARG GH_VERSION=2.101.0
-RUN set -eux; \
-    case "$(dpkg --print-architecture)" in \
-      amd64) gh_arch=amd64 ;; \
-      arm64) gh_arch=arm64 ;; \
-      *) echo "unsupported architecture: $(dpkg --print-architecture)" >&2; exit 1 ;; \
-    esac; \
-    tarball="gh_${GH_VERSION}_linux_${gh_arch}.tar.gz"; \
-    base="https://github.com/cli/cli/releases/download/v${GH_VERSION}"; \
-    curl -fsSL -o "/tmp/${tarball}" "${base}/${tarball}"; \
-    curl -fsSL "${base}/gh_${GH_VERSION}_checksums.txt" \
-      | grep " ${tarball}\$" | sed "s|  |  /tmp/|" | sha256sum -c -; \
-    tar -xzf "/tmp/${tarball}" -C /tmp; \
-    install -m 0755 "/tmp/gh_${GH_VERSION}_linux_${gh_arch}/bin/gh" /usr/local/bin/gh; \
-    ln -sf /usr/local/bin/gh /usr/bin/gh; \
-    rm -rf "/tmp/${tarball}" "/tmp/gh_${GH_VERSION}_linux_${gh_arch}"; \
-    gh --version
+COPY --from=gh /out/bin/gh /usr/local/bin/gh
+RUN ln -sf /usr/local/bin/gh /usr/bin/gh && gh --version
 
 # --- browser testing: Playwright with Chromium and Firefox -----------------
 # Installed globally (the CLI, plus the `playwright` module for scripts: NODE_PATH
 # points at it) with the browsers in /opt, clear of ~, which the launcher replaces
-# with bind mounts. --with-deps pulls the system libraries and fonts the browsers
-# need via apt, hence the list cleanup. Chromium's own sandbox needs user
-# namespaces that Docker's default seccomp profile refuses, so launch it with
-# `--no-sandbox` (the container is the sandbox) or run the launcher with --containers.
+# with bind mounts. install-deps pulls the system libraries and fonts the
+# browsers need via apt. Each browser's chmod shares its install's layer, since
+# a chmod in a later layer would copy the whole browser into that layer again.
+# Chromium's own sandbox needs user namespaces that Docker's default seccomp
+# profile refuses, so launch it with `--no-sandbox` (the container is the
+# sandbox) or run the launcher with --containers.
 ARG PLAYWRIGHT_VERSION=1.57.0
 ENV PLAYWRIGHT_BROWSERS_PATH=/opt/playwright-browsers \
     NODE_PATH=/usr/local/lib/node_modules
-RUN set -eux; \
-    npm install -g "playwright@${PLAYWRIGHT_VERSION}"; \
-    playwright install --with-deps chromium firefox; \
-    chmod -R a+rX /opt/playwright-browsers; \
-    rm -rf /var/lib/apt/lists/* /root/.npm /tmp/*; \
-    playwright --version
+RUN --mount=type=cache,target=/root/.npm \
+    npm install -g "playwright@${PLAYWRIGHT_VERSION}" && playwright --version
+RUN --mount=type=cache,target=/var/lib/apt/lists,sharing=locked \
+    playwright install-deps chromium firefox
+RUN playwright install chromium \
+ && chmod -R a+rX /opt/playwright-browsers \
+ && rm -rf /tmp/*
+RUN playwright install firefox \
+ && chmod -R a+rX /opt/playwright-browsers/firefox-* \
+ && rm -rf /tmp/*
 
 # --- rootless containers: buildah builds, podman runs ----------------------
 # The container user has no root and no docker socket, so images are built and
@@ -206,10 +257,10 @@ RUN set -eux; \
 # "host" below), so --net none reaches them too. fuse-overlayfs is the fallback
 # for kernels without unprivileged overlay mounts (< 5.13); the storage the
 # launcher mounts is a real filesystem, so native overlay works there.
-RUN apt-get update && apt-get install -y --no-install-recommends \
-      buildah podman uidmap crun catatonit \
- && rm -rf /var/lib/apt/lists/* \
- && buildah --version && podman --version
+RUN --mount=type=cache,target=/var/lib/apt/lists,sharing=locked \
+    apt-get update && apt-get install -y --no-install-recommends \
+      buildah podman uidmap crun catatonit
+RUN buildah --version && podman --version
 
 # Defaults for a container that is itself inside a container. Drop-ins, so the
 # Debian-shipped base files stay untouched:
@@ -219,9 +270,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 #     mode that needs the fewest nested namespaces;
 #   * short names resolve on docker.io only, so `FROM python:3.13` means what it
 #     means to docker instead of stopping to ask which registry.
-RUN set -eux; \
-    mkdir -p /etc/containers/containers.conf.d /etc/containers/registries.conf.d; \
-    printf '%s\n' \
+RUN mkdir -p /etc/containers/containers.conf.d /etc/containers/registries.conf.d
+RUN printf '%s\n' \
       '[containers]' \
       'netns = "host"' \
       'cgroups = "disabled"' \
@@ -230,34 +280,16 @@ RUN set -eux; \
       '[engine]' \
       'cgroup_manager = "cgroupfs"' \
       'events_logger = "file"' \
-      > /etc/containers/containers.conf.d/50-app-sandbox.conf; \
-    printf '%s\n' \
+      > /etc/containers/containers.conf.d/50-app-sandbox.conf
+RUN printf '%s\n' \
       'unqualified-search-registries = ["docker.io"]' \
       > /etc/containers/registries.conf.d/50-app-sandbox.conf
 
 ENV BUILDAH_ISOLATION=chroot
 
-# --- Claude Code (native binary, checksum-verified) ------------------------
-# The official install.sh writes into $HOME, which the launcher replaces with a
-# bind mount at runtime, and it always fetches `latest`. Mirror its download
-# logic instead so the binary lands in the image at a fixed, pinnable version.
-RUN set -eux; \
-    base=https://downloads.claude.ai/claude-code-releases; \
-    case "${CLAUDE_VERSION}" in \
-      stable|latest) version="$(curl -fsSL "${base}/${CLAUDE_VERSION}")" ;; \
-      *) version="${CLAUDE_VERSION}" ;; \
-    esac; \
-    case "$(dpkg --print-architecture)" in \
-      amd64) platform=linux-x64 ;; \
-      arm64) platform=linux-arm64 ;; \
-      *) echo "unsupported architecture: $(dpkg --print-architecture)" >&2; exit 1 ;; \
-    esac; \
-    checksum="$(curl -fsSL "${base}/${version}/manifest.json" \
-      | jq -er --arg p "${platform}" '.platforms[$p].checksum')"; \
-    curl -fsSL -o /usr/local/bin/claude "${base}/${version}/${platform}/claude"; \
-    echo "${checksum}  /usr/local/bin/claude" | sha256sum -c -; \
-    chmod 0755 /usr/local/bin/claude; \
-    echo "${version}" > /etc/claude-code-version
+# --- Claude Code -----------------------------------------------------------
+COPY --from=claude /dl/claude /usr/local/bin/claude
+COPY --from=claude /dl/version /etc/claude-code-version
 
 # --- read-only git credentials ---------------------------------------------
 # `sandbox claude-code --git-ro` mounts a netrc holding a read-only forge token at
@@ -269,47 +301,38 @@ RUN set -eux; \
 # named by a mounted ~/.gitconfig, which is the existing default-sandbox
 # behaviour. `git config --system` appends, leaving the git-lfs filters alone.
 COPY --from=helpers /out/git-credential-netrc-ro /usr/local/bin/git-credential-netrc-ro
-RUN set -eux; \
-    git config --system credential.helper netrc-ro; \
-    git config --system --get credential.helper; \
-    printf 'protocol=https\nhost=example.invalid\n\n' \
+RUN git config --system credential.helper netrc-ro \
+ && git config --system --get credential.helper
+RUN printf 'protocol=https\nhost=example.invalid\n\n' \
       | NETRC=/dev/null git-credential-netrc-ro get
 
 # --- status line -----------------------------------------------------------
 # Shows the launch configuration (--git, --git-ro, --containers, ...) under the
 # prompt. The launcher enables it per run with `claude --settings`.
 COPY --from=helpers /out/app-sandbox-statusline /usr/local/bin/app-sandbox-statusline
-RUN set -eux; \
-    echo '{}' | APP_SANDBOX_FLAGS='git-ro containers' app-sandbox-statusline
+RUN echo '{}' | APP_SANDBOX_FLAGS='git-ro containers' app-sandbox-statusline
 
-# --- user ------------------------------------------------------------------
-RUN set -eux; \
-    if ! getent group "${GID}" >/dev/null; then groupadd -g "${GID}" sandbox; fi; \
-    if ! getent passwd "${UID}" >/dev/null; then \
-      useradd -m -u "${UID}" -g "${GID}" -s /bin/bash sandbox; \
-    fi; \
-    home="$(getent passwd "${UID}" | cut -d: -f6)"; \
-    if [ "${home}" != /home/sandbox ]; then \
-      mkdir -p /home/sandbox && chown "${UID}:${GID}" /home/sandbox; \
-      usermod -d /home/sandbox "$(getent passwd "${UID}" | cut -d: -f1)"; \
-    fi; \
-    mkdir -p /projects /home/sandbox/.npm-global /home/sandbox/go /home/sandbox/.gem \
-             /home/sandbox/.cache /home/sandbox/.config /home/sandbox/.local/bin \
-             /home/sandbox/.local/share/containers /home/sandbox/.ssh; \
-    chown -R "${UID}:${GID}" /projects /home/sandbox; \
-    chmod 0700 /home/sandbox/.ssh
+# --- home ------------------------------------------------------------------
+# Whoever runs the image owns nothing in it, so home and the tool directories
+# under it are world-writable, like /tmp: only one uid ever runs in a container,
+# and what it creates there is its own. Home stays on the container's disk
+# rather than a tmpfs, because the Go, npm and uv caches would live in RAM.
+# .local/share/containers must exist: docker seeds the --containers volume
+# mounted there from this directory's mode.
+RUN mkdir -p /projects \
+ && install -d -m 1777 /home/sandbox /home/sandbox/.npm-global /home/sandbox/go /home/sandbox/.gem \
+      /home/sandbox/.cache /home/sandbox/.config /home/sandbox/.local \
+      /home/sandbox/.local/bin /home/sandbox/.local/share \
+      /home/sandbox/.local/share/containers /home/sandbox/.local/state
 
 # 65536 subordinate ids for buildah/podman, so an image's own users (_apt,
-# nobody, ...) have somewhere to map. The range must not contain the user's own
-# uid/gid or the kernel rejects the map, so start above both when they are past
-# the usual 100000. XDG_RUNTIME_DIR is where podman keeps per-session state;
-# with no login session nothing else creates it.
-RUN set -eux; \
-    sub=100000; \
-    for id in "${UID}" "${GID}"; do [ "${id}" -lt "${sub}" ] || sub=$((id + 1)); done; \
-    echo "$(getent passwd "${UID}" | cut -d: -f1):${sub}:65536" > /etc/subuid; \
-    echo "$(getent passwd "${UID}" | cut -d: -f1):${sub}:65536" > /etc/subgid; \
-    install -d -m 0700 -o "${UID}" -g "${GID}" "/run/user/${UID}"
+# nobody, ...) have somewhere to map. Granted by name, since the uid is the
+# caller's; the launcher's passwd always calls it `sandbox`. The range must not
+# contain the user's own uid/gid or the kernel rejects the map, so it starts at
+# 2^31, far above any real id (the launcher refuses one inside it). Podman's
+# per-session state goes in XDG_RUNTIME_DIR, a tmpfs the launcher provides.
+RUN echo "sandbox:2147483648:65536" > /etc/subuid \
+ && echo "sandbox:2147483648:65536" > /etc/subgid
 
 ENV HOME=/home/sandbox \
     LANG=C.UTF-8 \
@@ -318,7 +341,6 @@ ENV HOME=/home/sandbox \
     NPM_CONFIG_PREFIX=/home/sandbox/.npm-global \
     GOPATH=/home/sandbox/go \
     GEM_HOME=/home/sandbox/.gem \
-    XDG_RUNTIME_DIR=/run/user/${UID} \
     PATH=/home/sandbox/.local/bin:/home/sandbox/.npm-global/bin:/home/sandbox/go/bin:/home/sandbox/.gem/bin:/usr/local/go/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
 
 # Login shells (`--shell`, `bash -lc`) source /etc/profile, which overwrites PATH
@@ -330,11 +352,9 @@ RUN printf '%s\n' \
       'export PATH' \
       > /etc/profile.d/10-app-sandbox.sh
 
-# Read by the launcher to detect a uid/gid mismatch between image and caller.
-LABEL sandbox.uid="${UID}" \
-      sandbox.gid="${GID}" \
-      sandbox.description="Claude Code sandbox"
+LABEL sandbox.description="Claude Code sandbox"
 
-USER ${UID}:${GID}
+# The launcher always passes --user; this only keeps a bare `docker run` off root.
+USER 65534:65534
 WORKDIR /projects
 CMD ["claude"]
