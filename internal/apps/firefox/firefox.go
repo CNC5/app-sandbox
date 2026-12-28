@@ -142,7 +142,6 @@ func (a *App) Prepare(c *launcher.Core, r *launcher.Run) error {
 		return err
 	}
 	r.Env("MOZ_ENABLE_WAYLAND=1")
-	crun := launcher.RuntimeDir(c)
 
 	// --- hardening ---
 	// No capabilities, and the home directory is a tmpfs: only the profile outlives the container.
@@ -154,8 +153,7 @@ func (a *App) Prepare(c *launcher.Core, r *launcher.Run) error {
 	owner := fmt.Sprintf("uid=%d,gid=%d", c.HostUID, c.HostGID)
 	r.Security = append(r.Security, "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--shm-size", "2g",
 		"--tmpfs", home+":rw,mode=0700,"+owner,
-		"--tmpfs", "/tmp:rw,mode=1777",
-		"--tmpfs", crun+":rw,mode=0700,"+owner)
+		"--tmpfs", "/tmp:rw,mode=1777")
 	switch {
 	case a.seccompUnconfined:
 		r.Security = append(r.Security, "--security-opt", "seccomp=unconfined", "--security-opt", "apparmor=unconfined", "--security-opt", "label=disable")

@@ -41,8 +41,8 @@ var (
 )
 
 // hostEtc are the /etc entries the program may need from the host: the loader cache for the host's
-// libraries, certificates, fonts and desktop config. Everything else in /etc is the image's,
-// passwd and group included, so the container user resolves.
+// libraries, certificates, fonts and desktop config. Everything else in /etc is the image's, but
+// for passwd and group, which the launcher generates so the container user resolves.
 var hostEtc = []string{
 	"ld.so.cache", "ssl", "ca-certificates", "pki", "fonts", "xdg", "gtk-3.0",
 	"mime.types", "protocols", "services", "terminfo", "alternatives", "localtime",
@@ -213,8 +213,7 @@ func (a *App) Prepare(c *launcher.Core, r *launcher.Run) error {
 	owner := fmt.Sprintf("uid=%d,gid=%d", c.HostUID, c.HostGID)
 	r.Security = append(r.Security, "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
 		"--tmpfs", home+":rw,mode=0700,"+owner,
-		"--tmpfs", "/tmp:rw,mode=1777",
-		"--tmpfs", launcher.RuntimeDir(c)+":rw,mode=0700,"+owner)
+		"--tmpfs", "/tmp:rw,mode=1777")
 
 	name := filepath.Base(prog)
 	r.Tag("exec:"+ids.Sanitize(name), "host-root:ro")

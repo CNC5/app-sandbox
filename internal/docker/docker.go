@@ -48,6 +48,11 @@ func (d *Docker) ImageExists(image string) bool {
 	return exec.Command(d.Path, "image", "inspect", image).Run() == nil
 }
 
+// ImageID returns the image's content id (sha256:...).
+func (d *Docker) ImageID(image string) (string, error) {
+	return d.Output("image", "inspect", "-f", "{{.Id}}", image)
+}
+
 // ImageLabel returns the label's value, or "" when it is missing or the image cannot be inspected.
 func (d *Docker) ImageLabel(image, key string) string {
 	out, err := d.Output("image", "inspect", "-f", `{{index .Config.Labels "`+key+`"}}`, image)

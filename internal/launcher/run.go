@@ -120,7 +120,8 @@ func (c *Core) findDocker() (*docker.Docker, error) {
 	return c.Docker, nil
 }
 
-// buildImage builds c.Image from the app's Dockerfile, for the caller's ids.
+// buildImage builds c.Image from the app's Dockerfile. The image is the same for every caller: the
+// user comes in at run time (see mountUser).
 func (c *Core) buildImage(app App) error {
 	d, err := c.findDocker()
 	if err != nil {
@@ -129,8 +130,7 @@ func (c *Core) buildImage(app App) error {
 	if _, err := os.Stat(filepath.Join(c.AppDir, "Dockerfile")); err != nil {
 		return fmt.Errorf("no Dockerfile in %s", c.AppDir)
 	}
-	build := []string{"build", "--build-arg", "UID=" + itoa(c.HostUID), "--build-arg", "GID=" + itoa(c.HostGID)}
-	build = append(build, app.BuildArgs()...)
+	build := append([]string{"build"}, app.BuildArgs()...)
 	if err := run(d.Command(append(build, "-t", c.Image, c.AppDir)...)); err != nil {
 		return err
 	}
@@ -278,11 +278,11 @@ func Main(c *Core, app App, args []string) error {
 			return ErrDone
 		}
 	}
-	imgUID, imgGID := d.ImageLabel(c.Image, "sandbox.uid"), d.ImageLabel(c.Image, "sandbox.gid")
-	if imgUID != "" && (imgUID != itoa(c.HostUID) || imgGID != itoa(c.HostGID)) {
-		msg.Warn("image %s was built for %s:%s but you are %s;", c.Image, imgUID, imgGID, c.User())
-		msg.Warn("files stay correctly owned, but the container user will be unnamed.")
-		msg.Warn("run '%s --build' to rebuild for your ids.", msg.Prog)
+	// Images used to be built for one caller's ids, and labelled with them. One still runs (the
+	// mounted passwd wins), but its home belongs to whoever built it.
+	if uid := d.ImageLabel(c.Image, "sandbox.uid"); uid != "" {
+		msg.Warn("image %s was built for uid %s by an older version of %s;", c.Image, uid, msg.Prog)
+		msg.Warn("run '%s --build' to replace it with one that serves every user.", msg.Prog)
 	}
 
 	// --- network ---
@@ -333,6 +333,11 @@ func Main(c *Core, app App, args []string) error {
 	}
 	r.Tag("profile:" + c.ProfileName)
 
+	// --- the user ---
+	if err := c.mountUser(d, r); err != nil {
+		return err
+	}
+
 	// --- the app: mounts, credentials, command ---
 	if err := app.Prepare(c, r); err != nil {
 		return err
@@ -340,6 +345,12 @@ func Main(c *Core, app App, args []string) error {
 	if r.Name == "" || r.Workdir == "" || len(r.Cmd) == 0 {
 		return fmt.Errorf("app %s did not set its container name, workdir and command", c.App)
 	}
+
+	// The runtime dir (podman's state, the Wayland and pulse sockets) is the caller's, like the
+	// host's; nothing creates it without a login session.
+	crun := RuntimeDir(c)
+	r.Security = append(r.Security, "--tmpfs", fmt.Sprintf("%s:rw,mode=0700,uid=%d,gid=%d", crun, c.HostUID, c.HostGID))
+	r.Env("XDG_RUNTIME_DIR=" + crun)
 
 	// A fork bomb stays in here. Threads count, so leave room for make -j and Go;
 	// --docker-arg --pids-limit=N comes later and wins.

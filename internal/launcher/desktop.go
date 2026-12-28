@@ -12,7 +12,7 @@ import (
 
 // Desktop is what a GUI app gets from the host, each on request: its Wayland compositor, the GPU
 // and the pulse (or pipewire-pulse) socket. Sockets land in the container's own runtime dir,
-// /run/user/<uid>, which the caller backs with a tmpfs (see RuntimeDir).
+// /run/user/<uid>, which the core backs with a tmpfs and names in $XDG_RUNTIME_DIR (see RuntimeDir).
 type Desktop struct {
 	Wayland, GPU, Audio bool
 }
@@ -30,9 +30,6 @@ func hostRuntimeDir(c *Core) string {
 // Prepare mounts what was asked for and sets the env for it.
 func (d Desktop) Prepare(c *Core, r *Run) error {
 	hostRun, crun := hostRuntimeDir(c), RuntimeDir(c)
-	if d.Wayland || d.Audio {
-		r.Env("XDG_RUNTIME_DIR=" + crun)
-	}
 	if d.Wayland {
 		wl := os.Getenv("WAYLAND_DISPLAY")
 		if wl == "" {

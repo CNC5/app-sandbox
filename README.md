@@ -59,7 +59,10 @@ CIDRs), from `$APP_SANDBOX_ALLOWED_IPS`, else the profile's `allow` lines, else
 `~/.config/app-sandbox/allowed-ips` (one per line). It fails closed: no entries, no run.
 
 Containers run as your uid:gid (files stay yours), with no capabilities, `no-new-privileges` and a
-`--pids-limit` of 4096. `claude-code` and `exec` let you opt out of parts of the seal
+`--pids-limit` of 4096. Images have no user of their own, so one image serves every user on a
+machine: the launcher mounts a read-only `/etc/passwd` and `/etc/group` naming your uid `sandbox`,
+regenerated on every run from the image's own and kept in `$XDG_RUNTIME_DIR`, out of any sandbox's
+reach. `claude-code` and `exec` let you opt out of parts of the seal
 (`--no-bridge`, `--no-ip-check`, `--net none`); `firefox` does not.
 
 ## Profiles
@@ -219,15 +222,14 @@ the like; never `shadow` or ssh config). This needs a merged-usr host.
 
 - Only mounts and profiles persist. Anything installed with `apt`, `npm -g`, `pip` or `go install`
   vanishes on exit; add it to the app's Dockerfile instead.
-- Images are built for the uid:gid that ran `--build`. On a shared machine each user needs their own
-  (`--image app-sandbox-claude-code:alice`, or `APP_SANDBOX_<APP>_IMAGE`).
 - The pids limit of 4096 can be changed with `--docker-arg --pids-limit=N`.
 
 ## Adding an app
 
 Implement `launcher.App` in `internal/apps/<name>/` (the contract is documented in
 `internal/launcher/launcher.go`), register it in `internal/apps/apps.go`, and put its Dockerfile and
-files in `apps/<name>/`. The seal, profiles, project mounts and desktop wiring (`--wayland`, `--gpu`,
+files in `apps/<name>/`; the image needs no user, since the container user, its passwd entry and
+its runtime dir come from the launcher. The seal, profiles, project mounts and desktop wiring (`--wayland`, `--gpu`,
 `--audio`) are shared, in `internal/seal`, `internal/profile` and `internal/launcher`.
 
 ## License

@@ -170,6 +170,10 @@ func TestPrepare(t *testing.T) {
 			t.Errorf("mounts %q lack %s", r.Mounts, m)
 		}
 	}
+	// The runtime dir is the core's: a second tmpfs there would be a duplicate mount point.
+	if slices.ContainsFunc(r.Security, func(f string) bool { return strings.HasPrefix(f, launcher.RuntimeDir(c)+":") }) {
+		t.Errorf("security %q mounts the runtime dir", r.Security)
+	}
 	// The program's own directory is not mounted, so it is not on PATH; it runs by its path.
 	if !slices.Contains(r.AutoEnv, "PATH=/usr/bin") {
 		t.Errorf("env %q lacks the filtered PATH", r.AutoEnv)

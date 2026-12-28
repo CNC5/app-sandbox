@@ -12,6 +12,11 @@ import (
 	"app-sandbox/internal/msg"
 )
 
+// subIDStart and subIDCount are the range the image's /etc/subuid and /etc/subgid grant the
+// container user, by name, for buildah and podman (see the Dockerfile). It must not contain the
+// user's own ids.
+const subIDStart, subIDCount = 2147483648, 65536
+
 // Prepare clones the instance, mounts the project, decides what git and ssh credentials the
 // sandbox gets, and builds the claude command line.
 func (a *App) Prepare(c *launcher.Core, r *launcher.Run) error {

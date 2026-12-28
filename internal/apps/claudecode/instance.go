@@ -72,6 +72,13 @@ func (a *App) Validate(c *launcher.Core) error {
 		}
 		return launcher.ErrDone
 	}
+	if a.containers {
+		for _, id := range []int{c.HostUID, c.HostGID} {
+			if id >= subIDStart && id < subIDStart+subIDCount {
+				return fmt.Errorf("--containers: your id %d is inside the image's subordinate id range %d-%d, which the kernel refuses to map", id, subIDStart, subIDStart+subIDCount-1)
+			}
+		}
+	}
 	if a.repoURL != "" || a.instanceID != "" {
 		if a.workdirName != "" {
 			return fmt.Errorf("-w/--workdir names the $PWD mount, which a repo instance replaces; use '%s <url> <id>' or -i ID", msg.Prog)
