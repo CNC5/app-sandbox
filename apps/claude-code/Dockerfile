@@ -41,6 +41,9 @@ RUN case "${TARGETARCH}" in \
 RUN --mount=type=cache,target=/var/lib/apt/lists,sharing=locked \
     apt-get update && apt-get install -y --no-install-recommends \
       ca-certificates curl jq xz-utils
+# Every download below retries a dropped connection rather than failing the
+# build on it; plain --retry leaves out resets and refused connections.
+RUN printf '%s\n' 'retry = 5' 'retry-delay = 2' 'retry-all-errors' > /root/.curlrc
 WORKDIR /dl
 
 # --- Node.js (official tarball, current LTS) -------------------------------
