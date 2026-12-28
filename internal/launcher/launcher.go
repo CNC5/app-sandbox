@@ -11,11 +11,12 @@ package launcher
 
 import (
 	"errors"
-	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+
+	"github.com/spf13/pflag"
 
 	"app-sandbox/internal/docker"
 	"app-sandbox/internal/profile"
@@ -26,10 +27,10 @@ const (
 	ProjectRoot   = "/projects"
 )
 
-// App is what an app provides. The launcher calls, in this order: Profile, Exclusive, BuildArgs
-// and DefaultImage right after construction; ParseArg at every argument the core does not own;
-// Validate after parsing, before docker is touched; Prepare after the image exists, the seal
-// checks passed and the profile is mounted.
+// App is what an app provides. Help and Flags are called when its command is built; Profile,
+// Exclusive, BuildArgs and DefaultImage right after construction; Arg at every argument that is not
+// a flag; Validate after parsing, before docker is touched; Prepare after the image exists, the
+// seal checks passed and the profile is mounted.
 type App interface {
 	// DefaultImage is the image used unless --image says otherwise.
 	DefaultImage() string
@@ -39,11 +40,14 @@ type App interface {
 	Exclusive() bool
 	// BuildArgs are extra `docker build` arguments.
 	BuildArgs() []string
-	// Usage prints the app's --help; c.CoreOptions and c.CoreEnv give the shared blocks.
-	Usage(w io.Writer, c *Core)
-	// ParseArg is called with the remaining arguments at the first one the core does not own, and
-	// returns how many it consumed (>= 1). Unknown arguments go to c.AppArgs.
-	ParseArg(c *Core, args []string) (int, error)
+	// Help is the one-line summary and the prose of its --help; the flags are listed from Flags,
+	// and the shared environment (CoreEnv) is appended.
+	Help() (short, long string)
+	// Flags defines the app's own flags on fs.
+	Flags(fs *pflag.FlagSet)
+	// Arg is called with the remaining arguments at each one that is not a flag, and returns how
+	// many it consumed (>= 1). What it does not use goes to c.AppArgs.
+	Arg(c *Core, args []string) (int, error)
 	// Validate may return ErrDone to end the run successfully (e.g. after listing something).
 	Validate(c *Core) error
 	// Prepare fills r: mounts, env, security flags, tags, the command, its name and workdir.
@@ -94,8 +98,7 @@ type Core struct {
 	envFlags                                                       []string // the user's -e flags
 
 	// Which settings a flag or the environment gave; the profile config fills only the others.
-	// profileFlag: the top-level --profile was given; profileGiven: any --profile or the environment.
-	profileFlag, profileGiven, bridgeSet, subnetSet, ipRangeSet, gwModeSet, allowedSet bool
+	profileGiven, bridgeSet, subnetSet, ipRangeSet, gwModeSet, allowedSet bool
 }
 
 // Run is what an app's Prepare fills in for the final `docker run`.

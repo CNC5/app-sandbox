@@ -13,14 +13,8 @@ import (
 func parse(args ...string) (*App, *launcher.Core, error) {
 	a := &App{}
 	c := &launcher.Core{}
-	for len(args) > 0 {
-		n, err := a.ParseArg(c, args)
-		if err != nil {
-			return a, c, err
-		}
-		args = args[n:]
-	}
-	return a, c, nil
+	o := &launcher.Options{}
+	return a, c, c.Parse(a, o, launcher.NewFlagSet(a, o), args)
 }
 
 func TestParseArg(t *testing.T) {

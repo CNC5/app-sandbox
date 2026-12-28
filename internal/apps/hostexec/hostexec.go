@@ -12,11 +12,12 @@ package hostexec
 import (
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+
+	"github.com/spf13/pflag"
 
 	"app-sandbox/internal/ids"
 	"app-sandbox/internal/launcher"
@@ -76,8 +77,8 @@ func (a *App) Profile() []profile.Entry {
 func (a *App) Exclusive() bool     { return false }
 func (a *App) BuildArgs() []string { return nil }
 
-func (a *App) Usage(w io.Writer, c *launcher.Core) {
-	fmt.Fprintf(w, `Usage: %s [sandbox options] [--] PROGRAM [args...]
+func (a *App) Help() (string, string) {
+	return "A host program, against the host's own /usr and /opt", fmt.Sprintf(`Usage: %s [flags] [--] PROGRAM [args...]
 
 Runs a host program in an ephemeral Docker container under the seal: attached to the host bridge,
 started only if the exit IP is on the allowlist and geolocates to its city, TZ set from that city.
@@ -90,56 +91,27 @@ so the program runs against the host's libraries. That needs a merged-usr host. 
 mounted: ~ is a tmpfs, with ~/.config, ~/.local/share and ~/.local/state kept in the profile.
 $PWD is mounted at /projects/NAME and is the working directory. No capabilities, no setuid.
 
-Sandbox options:
-  -m, --mount DIR[:NAME]  Also mount DIR at /projects/NAME. Repeatable.
-  -w, --workdir NAME      Name for the $PWD mount (default: basename of $PWD).
-      --no-pwd            Do not mount $PWD; start in ~.
-      --ro PATH           Mount PATH read-only at the same path: a venv, a toolchain under ~, the
-                          rest of what a program outside /usr and /opt needs. Repeatable.
-      --wayland           Pass the host's Wayland socket ($WAYLAND_DISPLAY) through.
-      --gpu               Pass /dev/dri through.
-      --audio             Pass the host's pulse/pipewire-pulse socket through.
-%s
 Environment:
-  APP_SANDBOX_EXEC_IMAGE (default: %s)
-%s`, msg.Prog, strings.Join(hostEtc, " "), c.CoreOptions(), c.Image, c.CoreEnv())
+  APP_SANDBOX_EXEC_IMAGE (default: %s)`, msg.Prog+" exec", strings.Join(hostEtc, " "), a.DefaultImage())
 }
 
-// ParseArg takes the app's options up to the program; the program and everything after it go to
-// c.AppArgs untouched.
-func (a *App) ParseArg(c *launcher.Core, args []string) (int, error) {
-	for _, o := range []struct {
-		names []string
-		set   func(string)
-	}{
-		{[]string{"-m", "--mount"}, func(v string) { a.extraMounts = append(a.extraMounts, v) }},
-		{[]string{"-w", "--workdir"}, func(v string) { a.workdirName = v }},
-		{[]string{"--ro"}, func(v string) { a.ro = append(a.ro, v) }},
-	} {
-		if v, n, ok, err := launcher.TakeValue(args, o.names...); ok {
-			if err == nil {
-				o.set(v)
-			}
-			return n, err
-		}
+func (a *App) Flags(fs *pflag.FlagSet) {
+	fs.StringArrayVarP(&a.extraMounts, "mount", "m", nil, "mount `DIR[:NAME]` at /projects/NAME too (repeatable)")
+	fs.StringVarP(&a.workdirName, "workdir", "w", "", "`NAME` for the $PWD mount (default: basename of $PWD)")
+	fs.BoolVar(&a.noPWD, "no-pwd", false, "do not mount $PWD; start in ~")
+	fs.StringArrayVar(&a.ro, "ro", nil, "mount `PATH` read-only at the same path: a venv, a toolchain under ~ (repeatable)")
+	fs.BoolVar(&a.desktop.Wayland, "wayland", false, "pass the host's Wayland socket ($WAYLAND_DISPLAY) through")
+	fs.BoolVar(&a.desktop.GPU, "gpu", false, "pass /dev/dri through")
+	fs.BoolVar(&a.desktop.Audio, "audio", false, "pass the host's pulse/pipewire-pulse socket through")
+}
+
+// Arg takes the program: it and everything after it go to c.AppArgs untouched.
+func (a *App) Arg(c *launcher.Core, args []string) (int, error) {
+	if strings.HasPrefix(args[0], "-") {
+		return 0, fmt.Errorf("unknown option %s (put the program after --)", args[0])
 	}
-	switch args[0] {
-	case "--no-pwd":
-		a.noPWD = true
-	case "--wayland":
-		a.desktop.Wayland = true
-	case "--gpu":
-		a.desktop.GPU = true
-	case "--audio":
-		a.desktop.Audio = true
-	default:
-		if strings.HasPrefix(args[0], "-") {
-			return 0, fmt.Errorf("unknown option %s (put the program after --)", args[0])
-		}
-		c.AppArgs = append(c.AppArgs, args...)
-		return len(args), nil
-	}
-	return 1, nil
+	c.AppArgs = append(c.AppArgs, args...)
+	return len(args), nil
 }
 
 func (a *App) Validate(c *launcher.Core) error {

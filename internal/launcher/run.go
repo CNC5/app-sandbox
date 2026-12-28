@@ -12,6 +12,8 @@ import (
 	"syscall"
 	"unsafe"
 
+	"github.com/spf13/pflag"
+
 	"app-sandbox/internal/docker"
 	"app-sandbox/internal/ids"
 	"app-sandbox/internal/msg"
@@ -54,13 +56,6 @@ func NewCore(name, appDir string) *Core {
 		gwModeSet:         gwSet,
 		allowedSet:        os.Getenv("APP_SANDBOX_ALLOWED_IPS") != "" || allowedFileSet,
 	}
-}
-
-// SetProfile is the top-level --profile, given before the app's name. It wins over the
-// environment, like any flag; the app-level --profile may only repeat it.
-func (c *Core) SetProfile(name string) {
-	c.ProfileName = name
-	c.profileFlag, c.profileGiven = true, true
 }
 
 // pickProfile asks for the profile, on the terminal, and writes the config of a new one.
@@ -207,9 +202,10 @@ func (c *Core) allowed() ([]seal.Allowed, error) {
 // User is the --user value for every container: the caller's uid:gid.
 func (c *Core) User() string { return fmt.Sprintf("%d:%d", c.HostUID, c.HostGID) }
 
-// Main runs app with the arguments that follow its name. It returns only on failure, on ErrDone,
-// or when the container ran as a child; otherwise it execs docker.
-func Main(c *Core, app App, args []string) error {
+// Main runs app with its arguments, those before its name included; fs holds the shared flags (o)
+// and the app's. It returns only on failure, on ErrDone or ErrHelp, or when the container ran as a
+// child; otherwise it execs docker.
+func Main(c *Core, app App, o *Options, fs *pflag.FlagSet, args []string) error {
 	c.Image = app.DefaultImage()
 	c.Profiles = profile.New(c.StateRoot, ConfigDir(), c.App, app.Profile())
 	r := &Run{}
@@ -217,7 +213,7 @@ func Main(c *Core, app App, args []string) error {
 	stopSignals := cleanupOnSignal(r)
 	defer stopSignals()
 
-	if err := c.parse(app, args); err != nil {
+	if err := c.Parse(app, o, fs, args); err != nil {
 		return err
 	}
 	if c.listProfiles {

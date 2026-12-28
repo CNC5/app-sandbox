@@ -1,6 +1,7 @@
 package launcher
 
 import (
+	"github.com/spf13/pflag"
 	"os"
 	"testing"
 
@@ -55,9 +56,7 @@ func TestResolveNetwork(t *testing.T) {
 		clear(t)
 		t.Setenv("APP_SANDBOX_BRIDGE", "br-env")
 		c := NewCore("app", "")
-		if _, _, err := c.parseValue([]string{"--bridge=br-flag"}); err != nil {
-			t.Fatal(err)
-		}
+		c.parseShared(t, "--bridge=br-flag")
 		c.resolveNetwork(cfg)
 		if c.Bridge != "br-flag" {
 			t.Errorf("%q", c.Bridge)
@@ -83,38 +82,36 @@ func TestAllowedSource(t *testing.T) {
 	}
 }
 
-func TestProfileTwice(t *testing.T) {
-	unsetenv(t, "APP_SANDBOX_PROFILE")
-	c := NewCore("app", "")
-	c.SetProfile("work")
-	if _, _, err := c.parseValue([]string{"--profile", "work"}); err != nil {
-		t.Errorf("repeat: %v", err)
-	}
-	if _, _, err := c.parseValue([]string{"--profile", "home"}); err == nil {
-		t.Error("conflict accepted")
-	}
-	c = NewCore("app", "")
-	if _, _, err := c.parseValue([]string{"--profile=home"}); err != nil || c.ProfileName != "home" {
-		t.Errorf("app-level only: %v %q", err, c.ProfileName)
-	}
-}
-
 func TestProfileGiven(t *testing.T) {
 	unsetenv(t, "APP_SANDBOX_PROFILE")
 	if c := NewCore("app", ""); c.profileGiven {
 		t.Error("given without anything")
 	}
 	c := NewCore("app", "")
-	c.SetProfile("work")
-	if !c.profileGiven {
-		t.Error("top-level --profile")
-	}
-	c = NewCore("app", "")
-	if c.parseValue([]string{"--profile=home"}); !c.profileGiven {
-		t.Error("app-level --profile")
+	if c.parseShared(t, "--profile=home"); !c.profileGiven || c.ProfileName != "home" {
+		t.Error("--profile")
 	}
 	t.Setenv("APP_SANDBOX_PROFILE", "env")
 	if c := NewCore("app", ""); !c.profileGiven {
 		t.Error("environment")
+	}
+}
+
+// noApp is an app with no flags of its own, which forwards every other argument.
+type noApp struct{ App }
+
+func (noApp) DefaultImage() string { return "none" }
+func (noApp) Flags(*pflag.FlagSet) {}
+func (noApp) Arg(c *Core, a []string) (int, error) {
+	c.AppArgs = append(c.AppArgs, a[0])
+	return 1, nil
+}
+
+// parseShared parses args as the shared flags of an app that has none of its own.
+func (c *Core) parseShared(t *testing.T, args ...string) {
+	t.Helper()
+	o := &Options{}
+	if err := c.Parse(noApp{}, o, NewFlagSet(noApp{}, o), args); err != nil {
+		t.Fatal(err)
 	}
 }

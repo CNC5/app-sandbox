@@ -1,8 +1,9 @@
 # app-sandbox
 
-Run an app in a throwaway, sealed Docker container, without it feeling like one. There are three
-apps — **`claude-code`** (Claude Code with a full dev toolchain), **`firefox`** and **`exec`** (any
-host program) — and they share one seal: a host bridge, an exit-IP allowlist checked before start,
+Run an app in a throwaway, sealed Docker container, without it feeling like one. There are four
+apps — **`claude-code`** (Claude Code with a full dev toolchain), **`firefox`**, **`browseros`**
+(BrowserOS neo, a Chromium fork for AI agents) and **`exec`** (any host program) — and they share
+one seal: a host bridge, an exit-IP allowlist checked before start,
 a profile bound to its exit city, your uid:gid, and no capabilities.
 
 Containers are `--rm`. What persists is explicit: the project you mount, the app's
@@ -38,13 +39,17 @@ sandbox claude-code git@github.com:me/app.git   # clone into a persistent instan
 
 sandbox firefox --profile work --audio --gpu
 sandbox firefox -- --private-window         # everything after -- goes to firefox
+sandbox --profile work browseros --gpu      # shared flags go before or after the app's name
 
 sandbox exec -- python3 script.py           # a host program, $PWD at /projects/<name>
 sandbox exec -m ~/Videos --wayland --gpu --audio mpv /projects/Videos/x.mkv
 ```
 
-**`sandbox <app> --help` lists every option and environment variable.** This README covers what
-they add up to.
+**`sandbox <app> --help` lists every option and environment variable.** The shared flags
+(`--profile`, `--net`, `--bridge`, `--no-bridge`, `--no-ip-check`, `--rebind`, `-e`, `--image`,
+`--build`, `--no-run`, `--docker-arg`, `--list-profiles`) are top-level, `sandbox [flags] <app>
+[app flags] [args...]`, and are accepted after the app's name too. This README covers what they add
+up to.
 
 ## The seal
 
@@ -62,8 +67,7 @@ Containers run as your uid:gid (files stay yours), with no capabilities, `no-new
 `--pids-limit` of 4096. Images have no user of their own, so one image serves every user on a
 machine: the launcher mounts a read-only `/etc/passwd` and `/etc/group` naming your uid `sandbox`,
 regenerated on every run from the image's own and kept in `$XDG_RUNTIME_DIR`, out of any sandbox's
-reach. `claude-code` and `exec` let you opt out of parts of the seal
-(`--no-bridge`, `--no-ip-check`, `--net none`); `firefox` does not.
+reach. Every app lets you opt out of parts of the seal (`--no-bridge`, `--no-ip-check`, `--net none`).
 
 ## Profiles
 
@@ -73,6 +77,7 @@ Each app keeps its persistent state in a named profile (`--profile NAME`, defaul
 |---|---|
 | `claude-code` | `~/.claude/`, `~/.claude.json` — login, settings, plugins, session and prompt history |
 | `firefox` | `~/profile/` — the Firefox profile |
+| `browseros` | `~/profile/` — the Chromium user-data-dir |
 | `exec` | `~/.config/`, `~/.local/share/`, `~/.local/state/` |
 
 A profile *name* is one network identity shared by every app: its bridge, allowed exits and bound
@@ -203,6 +208,27 @@ of the seal.
   `APP_SANDBOX_MSCOREFONTS=0` skips them); `--fonts-dir` adds fonts from a Windows install you own.
   Not covered: TCP/TLS fingerprints and the real GPU behind WebGL.
 - `$HOME` is a tmpfs, only the profile survives, and one container runs per profile.
+
+## BrowserOS
+
+[BrowserOS neo](https://github.com/browseros-ai/BrowserOS) (AGPL-3.0), from the vendor's `.deb`.
+
+- **Display and sandbox:** as for Firefox. The host's Wayland socket, and Chromium's
+  user-namespace sandbox under `apps/browseros/seccomp.json`, which is the same profile as
+  Firefox's (regenerate it with `apps/browseros/update-seccomp.sh`). The setuid `chrome_sandbox`
+  helper is removed from the image, since it cannot work there. `--no-browser-sandbox` and
+  `--seccomp-unconfined` trade this either way.
+- **Telemetry:** off by default.
+  - Chromium's is switched off by managed policies from `apps/browseros/policies.json`, mounted
+    read-only: metrics, URL-keyed collection, sign-in, sync, and WebRTC's local addresses.
+  - The bundled server's PostHog analytics and Sentry reports are switched off through its
+    environment (`CLAW_ANALYTICS_ENABLED=false`, an empty `CLAW_SENTRY_DSN`).
+  - `--telemetry` leaves all of it as shipped.
+- **Updates:** the CDN serves only the latest build, unversioned and without a checksum. Every
+  `--build` prints the package version and its sha256. Set `APP_SANDBOX_BROWSEROS_SHA256` to
+  pin it, and a different download then fails the build.
+- **MCP:** its MCP server listens inside the container only, so AI tools on the host or in other
+  sandboxes cannot reach it.
 
 ## exec
 

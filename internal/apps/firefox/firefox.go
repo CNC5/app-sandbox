@@ -1,19 +1,18 @@
 // Package firefox runs Firefox in an ephemeral container, under the seal.
 //
-// The seal is mandatory here (see Validate): there is no --no-ip-check, --no-bridge or --net. The
-// display is the host's Wayland compositor; the Firefox profile is the sandbox profile's profile/
+// The display is the host's Wayland compositor; the Firefox profile is the sandbox profile's profile/
 // entry, mounted at /home/sandbox/profile. One container per profile.
 package firefox
 
 import (
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 
+	"github.com/spf13/pflag"
+
 	"app-sandbox/internal/launcher"
-	"app-sandbox/internal/msg"
 	"app-sandbox/internal/profile"
 )
 
@@ -46,72 +45,39 @@ func (a *App) BuildArgs() []string {
 	return []string{"--build-arg", "MSCOREFONTS=" + v}
 }
 
-func (a *App) Usage(w io.Writer, c *launcher.Core) {
-	fmt.Fprintf(w, `Usage: %s [sandbox options] [firefox args...]
+func (a *App) Help() (string, string) {
+	return "Firefox, on the host's Wayland display", fmt.Sprintf(`Runs Firefox in an ephemeral Docker container under the seal: attached to the host bridge, started
+only if the exit IP is on the allowlist and geolocates to its city, TZ set from that city.
+--no-bridge, --no-ip-check and --net trade that away, as in any other app.
 
-Runs Firefox in an ephemeral Docker container under the seal: attached to the host bridge, started
-only if the exit IP is on the allowlist and geolocates to its city, TZ set from that city. The seal
-cannot be switched off for this app.
-
-Sandbox options:
-      --fonts-dir DIR     Mount DIR (fonts from a Windows install you own: Segoe UI, Calibri, ...)
-                          read-only for fontconfig. Pages see the fonts that are installed, so
-                          this is what makes the font set look like Windows' beyond the core fonts.
-      --gpu               Pass /dev/dri through.
-      --audio             Pass the host's pulse/pipewire-pulse socket through.
-      --seccomp-unconfined
-                          Run without docker's seccomp and AppArmor profiles instead of the
-                          bundled one, for a host where that profile is not enough.
-      --no-content-sandbox
-                          Switch Firefox's content sandbox off and keep docker's default seccomp
-                          profile. The container is then the only boundary around a renderer.
-%s
 Firefox's content sandbox runs, under apps/firefox/seccomp.json: docker's default seccomp profile
 plus unshare, clone and chroot, with AppArmor on and no capabilities. Regenerate it with
 apps/firefox/update-seccomp.sh.
 
 The display is the host's Wayland compositor ($WAYLAND_DISPLAY): a client of it can see and
-influence other windows to the extent your compositor allows. Everything after -- goes to firefox.
+influence other windows to the extent your compositor allows. Arguments that are not flags, and
+everything after --, go to firefox.
 
 Environment:
   APP_SANDBOX_FIREFOX_IMAGE (default: %s)
-  APP_SANDBOX_MSCOREFONTS (build: 1 downloads Microsoft's core fonts under their EULA, 0 skips)
-%s`, msg.Prog, c.CoreOptions(), c.Image, c.CoreEnv())
+  APP_SANDBOX_MSCOREFONTS (build: 1 downloads Microsoft's core fonts under their EULA, 0 skips)`, a.DefaultImage())
 }
 
-func (a *App) ParseArg(c *launcher.Core, args []string) (int, error) {
-	if v, n, ok, err := launcher.TakeValue(args, "--fonts-dir"); ok {
-		a.fontsDir = v
-		return n, err
-	}
-	switch args[0] {
-	case "--gpu":
-		a.useGPU = true
-	case "--audio":
-		a.useAudio = true
-	case "--seccomp-unconfined":
-		a.seccompUnconfined = true
-	case "--no-content-sandbox":
-		a.noContentSandbox = true
-	default:
-		c.AppArgs = append(c.AppArgs, args[0])
-	}
+func (a *App) Flags(fs *pflag.FlagSet) {
+	fs.StringVar(&a.fontsDir, "fonts-dir", "", "mount `DIR` (fonts from a Windows install you own: Segoe UI, Calibri, ...) read-only for fontconfig")
+	fs.BoolVar(&a.useGPU, "gpu", false, "pass /dev/dri through")
+	fs.BoolVar(&a.useAudio, "audio", false, "pass the host's pulse/pipewire-pulse socket through")
+	fs.BoolVar(&a.seccompUnconfined, "seccomp-unconfined", false, "run without docker's seccomp and AppArmor profiles instead of the bundled one")
+	fs.BoolVar(&a.noContentSandbox, "no-content-sandbox", false, "switch Firefox's content sandbox off and keep docker's default seccomp profile")
+}
+
+// Arg forwards everything that is not a flag to firefox.
+func (a *App) Arg(c *launcher.Core, args []string) (int, error) {
+	c.AppArgs = append(c.AppArgs, args[0])
 	return 1, nil
 }
 
-// Validate: the seal is not optional.
 func (a *App) Validate(c *launcher.Core) error {
-	if !c.IPCheck {
-		return errors.New("firefox: --no-ip-check is not available, the seal is the point of this app")
-	}
-	if !c.BridgeAttached {
-		return errors.New("firefox: it runs on the host bridge only; --no-bridge and --net are not available")
-	}
-	for _, d := range c.DockerExtra {
-		if launcher.IsNetworkArg(d) {
-			return fmt.Errorf("firefox: --docker-arg %s would replace the sealed network", d)
-		}
-	}
 	if a.seccompUnconfined && a.noContentSandbox {
 		return errors.New("firefox: --seccomp-unconfined and --no-content-sandbox are alternatives, pick one")
 	}

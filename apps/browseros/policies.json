@@ -1,0 +1,11 @@
+{
+  "MetricsReportingEnabled": false,
+  "UrlKeyedAnonymizedDataCollectionEnabled": false,
+  "SpellCheckServiceEnabled": false,
+  "SafeBrowsingExtendedReportingEnabled": false,
+  "BrowserSignin": 0,
+  "SyncDisabled": true,
+  "WebRtcIPHandling": "disable_non_proxied_udp",
+  "DefaultBrowserSettingEnabled": false,
+  "PromotionalTabsEnabled": false
+}

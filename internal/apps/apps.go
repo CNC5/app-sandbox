@@ -5,6 +5,7 @@ package apps
 import (
 	"slices"
 
+	"app-sandbox/internal/apps/browseros"
 	"app-sandbox/internal/apps/claudecode"
 	"app-sandbox/internal/apps/firefox"
 	"app-sandbox/internal/apps/hostexec"
@@ -12,6 +13,7 @@ import (
 )
 
 var registry = map[string]func() launcher.App{
+	"browseros":   browseros.New,
 	"claude-code": claudecode.New,
 	"exec":        hostexec.New,
 	"firefox":     firefox.New,

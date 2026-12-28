@@ -10,9 +10,14 @@
 # is still root over nothing it could use them on. Capabilities stay dropped and AppArmor stays on;
 # only the syscall allowlist grows.
 #
-# usage: update-seccomp.sh [DEFAULT_JSON]    (default: fetched from the moby/profiles main branch)
+# Chromium's namespace sandbox (apps/browseros) needs the same three, so its script calls this one.
+#
+# usage: update-seccomp.sh [DEFAULT_JSON [OUT_DIR]]
+#   DEFAULT_JSON  default: fetched from the moby/profiles main branch ("" for that, with OUT_DIR)
+#   OUT_DIR       where seccomp.json is written (default: this script's directory)
 set -euo pipefail
 here="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
+out="${2:-$here}"
 src="${1:-}"
 if [[ -z "$src" ]]; then
   src="$(mktemp)"; trap 'rm -f "$src"' EXIT
@@ -22,6 +27,6 @@ fi
 jq -e '.defaultAction == "SCMP_ACT_ERRNO" and (.syscalls | length) > 0' "$src" >/dev/null \
   || { echo "update-seccomp: $src is not an allowlist seccomp profile" >&2; exit 1; }
 jq '.syscalls += [{"names": ["clone", "unshare", "chroot"], "action": "SCMP_ACT_ALLOW"}]' "$src" \
-  > "$here/seccomp.json.new"
-mv "$here/seccomp.json.new" "$here/seccomp.json"
-echo "wrote $here/seccomp.json"
+  > "$out/seccomp.json.new"
+mv "$out/seccomp.json.new" "$out/seccomp.json"
+echo "wrote $out/seccomp.json"

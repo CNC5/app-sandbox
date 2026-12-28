@@ -118,12 +118,9 @@ func TestPositionalArgs(t *testing.T) {
 	parse := func(args ...string) (*App, []string) {
 		a := New().(*App)
 		c := launcher.NewCore("claude-code", "")
-		for len(args) > 0 {
-			n, err := a.ParseArg(c, args)
-			if err != nil {
-				t.Fatal(err)
-			}
-			args = args[n:]
+		o := &launcher.Options{}
+		if err := c.Parse(a, o, launcher.NewFlagSet(a, o), args); err != nil {
+			t.Fatal(err)
 		}
 		return a, c.AppArgs
 	}
@@ -144,5 +141,8 @@ func TestPositionalArgs(t *testing.T) {
 	}
 	if a, _ := parse("-m", "x", "--mount=y:z", "--git-ro=/f", "--ssh-hosts", "a,b", "--ssh-hosts=c"); !slices.Equal(a.extraMounts, []string{"x", "y:z"}) || a.netrcSrc != "/f" || !slices.Equal(a.sshHosts, []string{"a", "b", "c"}) {
 		t.Errorf("options: %+v", a)
+	}
+	if a, _ := parse("--git-ro", "-c"); !a.useNetrc || a.netrcSrc != "" {
+		t.Errorf("--git-ro alone: %v %q", a.useNetrc, a.netrcSrc)
 	}
 }

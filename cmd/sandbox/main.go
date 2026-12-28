@@ -1,9 +1,10 @@
 // sandbox — run an app inside an ephemeral, sealed docker container.
 //
-//	sandbox [--profile NAME] <app> [options] [app args...]
+//	sandbox [flags] <app> [app flags] [app args...]
 //	sandbox --list-profiles
 //
-// A profile is a name shared by every app: --profile picks it before the app does.
+// The shared flags (profile, network, image, build) are the top-level command's, and are accepted
+// after the app's name too. Each app is a subcommand.
 //
 // See package launcher for the seal and the app contract, and package apps for the apps.
 package main
@@ -13,8 +14,10 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"regexp"
 	"strings"
+
+	"github.com/spf13/cobra"
+	"github.com/spf13/pflag"
 
 	"app-sandbox/internal/apps"
 	"app-sandbox/internal/assets"
@@ -22,8 +25,6 @@ import (
 	"app-sandbox/internal/msg"
 	"app-sandbox/internal/profile"
 )
-
-var appName = regexp.MustCompile(`^[a-z][a-z0-9-]*$`)
 
 func main() {
 	os.Exit(run(os.Args[1:]))
@@ -39,45 +40,10 @@ func run(args []string) int {
 		return 1
 	}
 	msg.Prog = filepath.Base(self)
-	names := strings.Join(apps.Names(), " ")
 
-	top, args, err := parseTop(args)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "%s: %s\n", msg.Prog, err)
-		return 1
-	}
-	if top.listProfiles {
-		profile.ListAll(os.Stdout, launcher.StateRoot(), launcher.ConfigDir(), apps.Names())
-		return 0
-	}
-	if len(args) == 0 || top.help {
-		fmt.Printf("Usage: %s [--profile NAME] <app> [options] [app args...]\n       %s --list-profiles\napps: %s\n%s <app> --help for an app's options.\n", msg.Prog, msg.Prog, names, msg.Prog)
-		fmt.Printf("A profile is shared by every app; its network settings are in %s.\n", profile.ConfigPath(launcher.ConfigDir(), "NAME"))
-		if top.help {
-			return 0
-		}
-		return 1
-	}
-	name := args[0]
-	app, ok := apps.Get(name)
-	if !appName.MatchString(name) || !ok {
-		fmt.Fprintf(os.Stderr, "%s: no such app: %s (apps: %s)\n", msg.Prog, name, names)
-		return 1
-	}
-	// apps/<name>/, the app's Dockerfile and files, is embedded in the binary and unpacked here.
-	appDir, err := assets.AppDir(launcher.CacheDir(), name)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "%s: %s\n", msg.Prog, err)
-		return 1
-	}
-	msg.Prog += " " + name
-
-	c := launcher.NewCore(name, appDir)
-	c.AllApps = apps.Names()
-	if top.profile != "" {
-		c.SetProfile(top.profile)
-	}
-	err = launcher.Main(c, app, args[1:])
+	root := newRoot(mainApp)
+	root.SetArgs(args)
+	err = root.Execute()
 	var ee launcher.ExitError
 	switch {
 	case err == nil, errors.Is(err, launcher.ErrDone):
@@ -90,36 +56,77 @@ func run(args []string) int {
 	}
 }
 
-// topOptions are the options before the app's name.
-type topOptions struct {
-	profile            string
-	help, listProfiles bool
+// runApp runs an app's command: name, its implementation, the shared options and the command's
+// flags, and its arguments, those before the name included.
+type runApp func(name string, app launcher.App, o *launcher.Options, cmd *cobra.Command, args []string) error
+
+// newRoot is the top-level command, with a subcommand per app that calls run.
+func newRoot(run runApp) *cobra.Command {
+	o := &launcher.Options{}
+	root := &cobra.Command{
+		Use:   msg.Prog + " [flags] <app> [app flags] [app args...]",
+		Short: "Run an app in a throwaway, sealed Docker container",
+		Long: `Run an app in a throwaway, sealed Docker container: attached to a host bridge, started only if the
+exit IP is on the allowlist and geolocates to its city, as your uid:gid with no capabilities.
+The flags below are shared by every app and work before or after its name.`,
+		SilenceErrors: true,
+		SilenceUsage:  true,
+		Args:          cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			if o.ListProfiles {
+				profile.ListAll(os.Stdout, launcher.StateRoot(), launcher.ConfigDir(), apps.Names())
+				return nil
+			}
+			cmd.Help()
+			return launcher.ExitError{Code: 1}
+		},
+	}
+	root.CompletionOptions.DisableDefaultCmd = true
+	o.Register(root.PersistentFlags())
+	root.Flags().SortFlags = false
+	root.PersistentFlags().SortFlags = false
+
+	for _, name := range apps.Names() {
+		app, _ := apps.Get(name)
+		short, long := app.Help()
+		cmd := &cobra.Command{
+			Use:   name + " [flags] [args...]",
+			Short: short,
+			Long:  strings.TrimRight(long, "\n") + "\n\n" + launcher.CoreEnv(),
+			// The launcher parses: an app forwards flags it does not know, which pflag cannot.
+			DisableFlagParsing: true,
+			RunE: func(cmd *cobra.Command, args []string) error {
+				err := run(name, app, o, cmd, args)
+				if errors.Is(err, launcher.ErrHelp) {
+					return cmd.Help()
+				}
+				return err
+			},
+		}
+		cmd.Flags().SortFlags = false
+		app.Flags(cmd.Flags())
+		root.AddCommand(cmd)
+	}
+	return root
 }
 
-// parseTop takes the options before the app's name off args.
-func parseTop(args []string) (topOptions, []string, error) {
-	var t topOptions
-	for len(args) > 0 {
-		switch args[0] {
-		case "-h", "--help":
-			t.help = true
-			return t, args[1:], nil
-		case "--list-profiles":
-			t.listProfiles = true
-			return t, args[1:], nil
-		}
-		v, n, ok, err := launcher.TakeValue(args, "--profile")
-		if err != nil {
-			return t, nil, err
-		}
-		if !ok {
-			break
-		}
-		if v == "" {
-			return t, nil, fmt.Errorf("--profile requires a name")
-		}
-		t.profile = v
-		args = args[n:]
+// mainApp unpacks the app's files and runs it.
+func mainApp(name string, app launcher.App, o *launcher.Options, cmd *cobra.Command, args []string) error {
+	// apps/<name>/, the app's Dockerfile and files, is embedded in the binary and unpacked here.
+	appDir, err := assets.AppDir(launcher.CacheDir(), name)
+	if err != nil {
+		return err
 	}
-	return t, args, nil
+	msg.Prog += " " + name
+	c := launcher.NewCore(name, appDir)
+	c.AllApps = apps.Names()
+	return launcher.Main(c, app, o, flagSet(cmd), args)
+}
+
+// flagSet is the command's own flags and the inherited shared ones, in one set.
+func flagSet(cmd *cobra.Command) *pflag.FlagSet {
+	fs := pflag.NewFlagSet(cmd.Name(), pflag.ContinueOnError)
+	fs.AddFlagSet(cmd.LocalFlags())
+	fs.AddFlagSet(cmd.InheritedFlags())
+	return fs
 }
