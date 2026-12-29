@@ -54,6 +54,13 @@ type App interface {
 	Prepare(c *Core, r *Run) error
 }
 
+// Based is an app whose image is built FROM another app's. Base names that image, the directory it
+// is built from and its build arguments: it is built first when missing, and passed as the BASE
+// build argument. --build rebuilds only the app's own image.
+type Based interface {
+	Base() (image, appDir string, buildArgs []string, err error)
+}
+
 // ErrDone ends a run early with exit status 0.
 var ErrDone = errors.New("done")
 

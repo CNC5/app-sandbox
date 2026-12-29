@@ -1,0 +1,29 @@
+#!/bin/sh
+# with-browseros CMD [ARGS...] — start BrowserOS neo in the background, wait for its MCP proxy,
+# then exec CMD (claude, or bash for --shell) in the foreground. The container ends with CMD, and
+# docker's --init takes the browser down with it.
+#
+# Set by the launcher: BROWSEROS_PORT (the MCP proxy's port), BROWSEROS_LOG (where the browser's
+# output goes; hidden when unset), BROWSEROS_ARGS (extra browser arguments, e.g. --no-sandbox).
+port="${BROWSEROS_PORT:-9200}"
+log="${BROWSEROS_LOG:-/dev/null}"
+
+# shellcheck disable=SC2086 # BROWSEROS_ARGS is a list of flags
+browserclaw --user-data-dir="$HOME/.browseros" \
+  --browseros-proxy-port="$port" \
+  --ozone-platform=wayland --enable-features=UseOzonePlatform,WaylandWindowDecorations \
+  --lang=en-US --no-first-run --no-default-browser-check --disable-breakpad \
+  ${BROWSEROS_ARGS:-} >>"$log" 2>&1 </dev/null &
+
+# Claude connects at start-up, so give the proxy a moment; start anyway if it never comes up.
+i=0
+until curl -s -o /dev/null --max-time 1 "http://127.0.0.1:$port/mcp"; do
+  i=$((i + 1))
+  if [ "$i" -ge 40 ]; then
+    echo "with-browseros: no MCP server on port $port after 20s; starting without it (see --browser-log)" >&2
+    break
+  fi
+  sleep 0.5
+done
+
+exec "$@"

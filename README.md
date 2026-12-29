@@ -39,7 +39,7 @@ app-sandbox claude-code git@github.com:me/app.git  # clone into a persistent ins
 
 app-sandbox firefox --profile work --audio --gpu
 app-sandbox firefox -- --private-window     # everything after -- goes to firefox
-app-sandbox --profile work browseros --gpu  # shared flags go before or after the app's name
+app-sandbox --profile work browseros --gpu  # Claude Code driving BrowserOS; shared flags go anywhere
 
 app-sandbox exec -- python3 script.py       # a host program, $PWD at /projects/<name>
 app-sandbox exec -m ~/Videos --wayland --gpu --audio mpv /projects/Videos/x.mkv
@@ -77,7 +77,7 @@ Each app keeps its persistent state in a named profile (`--profile NAME`, defaul
 |---|---|
 | `claude-code` | `~/.claude/`, `~/.claude.json` — login, settings, plugins, session and prompt history |
 | `firefox` | `~/profile/` — the Firefox profile |
-| `browseros` | `~/profile/` — the Chromium user-data-dir |
+| `browseros` | `claude-code`'s, plus `~/.browseros/` — the browser's user-data-dir |
 | `exec` | `~/.config/`, `~/.local/share/`, `~/.local/state/` |
 
 A profile *name* is one network identity shared by every app: its bridge, allowed exits and bound
@@ -211,13 +211,26 @@ of the seal.
 
 ## BrowserOS
 
-[BrowserOS neo](https://github.com/browseros-ai/BrowserOS) (AGPL-3.0), from the vendor's `.deb`.
+`app-sandbox browseros` is `claude-code` with [BrowserOS neo](https://github.com/browseros-ai/BrowserOS)
+(AGPL-3.0, a Chromium fork for AI agents) in the same container, and Claude connected to it. It
+takes every `claude-code` flag, and Claude starts exactly as it does there.
 
-- **Display and sandbox:** as for Firefox. The host's Wayland socket, and Chromium's
-  user-namespace sandbox under `apps/browseros/seccomp.json`, which is the same profile as
-  Firefox's (regenerate it with `apps/browseros/update-seccomp.sh`). The setuid `chrome_sandbox`
-  helper is removed from the image, since it cannot work there. `--no-browser-sandbox` and
-  `--seccomp-unconfined` trade this either way.
+- **How they connect:** `with-browseros` starts the browser in the background on the host's
+  Wayland display. It waits for the browser's MCP proxy on `127.0.0.1:9200`, then runs Claude in
+  the foreground with `--mcp-config` pointing at it. The profile's `.claude.json` is not written.
+  When Claude exits, the container ends and the browser goes with it.
+- **Browser output:** hidden. `--browser-log` writes it to `.browseros.log` in the project, and
+  `--browser-log=FILE` writes it to a host file. Either way you can `tail -f` it.
+- **Image:** built FROM the `claude-code` image, which is built first if missing. `--build`
+  rebuilds only the browser layer; update Claude and the toolchains with
+  `app-sandbox claude-code --build`.
+- **Profile:** `.claude/` and `.claude.json` as in `claude-code`, plus `.browseros/`, the
+  browser's user-data-dir. One container per profile, since Chromium locks that directory.
+- **Sandbox:** Chromium's user-namespace sandbox runs under `apps/browseros/seccomp.json`, the
+  same profile as Firefox's (regenerate it with `apps/browseros/update-seccomp.sh`). The setuid
+  `chrome_sandbox` helper is removed from the image, since it cannot work there. `--containers`
+  runs the container unconfined anyway. `--no-browser-sandbox` and `--seccomp-unconfined` trade
+  the sandbox either way.
 - **Telemetry:** off by default.
   - Chromium's is switched off by managed policies from `apps/browseros/policies.json`, mounted
     read-only: metrics, URL-keyed collection, sign-in, sync, and WebRTC's local addresses.
@@ -225,10 +238,11 @@ of the seal.
     environment (`CLAW_ANALYTICS_ENABLED=false`, an empty `CLAW_SENTRY_DSN`).
   - `--telemetry` leaves all of it as shipped.
 - **Updates:** the CDN serves only the latest build, unversioned and without a checksum. Every
-  `--build` prints the package version and its sha256. Set `APP_SANDBOX_BROWSEROS_SHA256` to
-  pin it, and a different download then fails the build.
-- **MCP:** its MCP server listens inside the container only, so AI tools on the host or in other
-  sandboxes cannot reach it.
+  `--build` prints the package version and its sha256. Set `APP_SANDBOX_BROWSEROS_SHA256` to pin
+  it, and a different download then fails the build.
+- **MCP proxy reach:** the proxy listens on `0.0.0.0` inside the container. No port is published,
+  but other hosts on the sandbox's bridge network could reach it, subject to the browser's own
+  setting for remote MCP clients.
 
 ## exec
 

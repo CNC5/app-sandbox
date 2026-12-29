@@ -1,19 +1,20 @@
-# BrowserOS sandbox image: the browser (BrowserOS neo, a Chromium fork, packaged as "browserclaw"),
-# curl (the seal's exit-IP check runs it) and tzdata.
+# BrowserOS sandbox image: the claude-code image plus BrowserOS neo (a Chromium fork, packaged as
+# "browserclaw") and with-browseros, which starts the browser before claude.
 #
-# One image serves every user: the launcher runs it as the caller's uid:gid, so a profile directory
-# mounted from the host stays theirs.
+# BASE is the claude-code image; the launcher builds it first when missing and passes its tag. One
+# image serves every user: the launcher runs it as the caller's uid:gid.
 #
 # Layer order is by weight and by how rarely the layer changes: the apt installs come first, the
 # download next, and everything that depends on a build argument after its ARG line.
 
-FROM debian:trixie-slim
+ARG BASE=app-sandbox-claude-code:latest
+FROM ${BASE}
 
+USER root
 ENV DEBIAN_FRONTEND=noninteractive
 
 # --- what the browser needs at run time, beyond its package's Depends (heaviest) ---
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      ca-certificates curl tzdata locales \
       libgl1-mesa-dri libpulse0 xdg-utils \
  && rm -rf /var/lib/apt/lists/*
 
@@ -49,18 +50,12 @@ RUN set -eux; \
 # --- mount points the launcher fills --------------------------------------------
 RUN mkdir -p /etc/chromium/policies/managed
 
-# --- home ------------------------------------------------------------------
-# The image has no user: the launcher runs it as the caller's uid:gid, mounts a passwd naming that
-# uid, and puts a tmpfs of the caller's over /home/sandbox. This is only the mount point.
-RUN mkdir -p /home/sandbox/profile
+# --- the launcher's entry point --------------------------------------------------
+COPY with-browseros /usr/local/bin/with-browseros
 
-ENV HOME=/home/sandbox \
-    LANG=C.UTF-8 \
-    LC_ALL=C.UTF-8
-
-LABEL sandbox.description="BrowserOS sandbox"
+LABEL sandbox.description="Claude Code with BrowserOS neo"
 
 # The launcher always passes --user; this only keeps a bare `docker run` off root.
 USER 65534:65534
-WORKDIR /home/sandbox
-CMD ["browserclaw", "--user-data-dir=/home/sandbox/profile"]
+WORKDIR /projects
+CMD ["with-browseros", "claude"]

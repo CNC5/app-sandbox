@@ -126,6 +126,19 @@ func (c *Core) buildImage(app App) error {
 		return fmt.Errorf("no Dockerfile in %s", c.AppDir)
 	}
 	build := append([]string{"build"}, app.BuildArgs()...)
+	if b, ok := app.(Based); ok {
+		image, dir, args, err := b.Base()
+		if err != nil {
+			return err
+		}
+		if !d.ImageExists(image) {
+			msg.Info("base image %s not found, building it first (this takes a few minutes)", image)
+			if err := run(d.Command(append(append([]string{"build"}, args...), "-t", image, dir)...)); err != nil {
+				return err
+			}
+		}
+		build = append(build, "--build-arg", "BASE="+image)
+	}
 	if err := run(d.Command(append(build, "-t", c.Image, c.AppDir)...)); err != nil {
 		return err
 	}

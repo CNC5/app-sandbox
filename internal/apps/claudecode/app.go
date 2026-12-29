@@ -57,12 +57,18 @@ type App struct {
 	sshHosts    []string // --ssh-hosts, validated
 }
 
-func New() launcher.App {
+func New() launcher.App { return NewApp() }
+
+// NewApp is New for an app that builds on this one (browseros).
+func NewApp() *App {
 	return &App{
 		netrcFile:  envOr("APP_SANDBOX_NETRC", filepath.Join(launcher.ConfigDir(), "netrc")),
 		positional: true,
 	}
 }
+
+// Containers reports --containers, which runs the container without seccomp and AppArmor.
+func (a *App) Containers() bool { return a.containers }
 
 func envOr(key, def string) string {
 	if v := os.Getenv(key); v != "" {
