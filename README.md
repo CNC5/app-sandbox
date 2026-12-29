@@ -16,7 +16,7 @@ Needs Go 1.27+ and Docker.
 ```sh
 git clone https://github.com/CNC5/app-sandbox
 make -C app-sandbox                          # builds ./app-sandbox
-install app-sandbox/app-sandbox ~/.local/bin/sandbox
+install app-sandbox/app-sandbox ~/.local/bin/
 ```
 
 `make` builds a static binary with `apps/` (each app's Dockerfile and files) embedded, so it can be
@@ -25,29 +25,29 @@ rather than `go build`, which lacks the embedded `internal/assets/apps.tar`, and
 pulling. `make test` runs the tests.
 
 Each app's image is built on first run (claude-code downloads ~600MB of toolchains), or explicitly
-with `sandbox <app> --build --no-run`. `--build` is also how you update an app.
+with `app-sandbox <app> --build --no-run`. `--build` is also how you update an app.
 
 ## Quick start
 
 ```sh
 cd ~/some/project
-sandbox claude-code                         # Claude Code, project at /projects/project
-sandbox claude-code --resume                # pick up a session from an earlier container
-sandbox claude-code -p 'explain this repo'  # unknown arguments go to claude verbatim
-sandbox claude-code --shell                 # bash instead, same mounts
-sandbox claude-code git@github.com:me/app.git   # clone into a persistent instance and work there
+app-sandbox claude-code                     # Claude Code, project at /projects/project
+app-sandbox claude-code --resume            # pick up a session from an earlier container
+app-sandbox claude-code -p 'explain this repo'  # unknown arguments go to claude verbatim
+app-sandbox claude-code --shell             # bash instead, same mounts
+app-sandbox claude-code git@github.com:me/app.git  # clone into a persistent instance and work there
 
-sandbox firefox --profile work --audio --gpu
-sandbox firefox -- --private-window         # everything after -- goes to firefox
-sandbox --profile work browseros --gpu      # shared flags go before or after the app's name
+app-sandbox firefox --profile work --audio --gpu
+app-sandbox firefox -- --private-window     # everything after -- goes to firefox
+app-sandbox --profile work browseros --gpu  # shared flags go before or after the app's name
 
-sandbox exec -- python3 script.py           # a host program, $PWD at /projects/<name>
-sandbox exec -m ~/Videos --wayland --gpu --audio mpv /projects/Videos/x.mkv
+app-sandbox exec -- python3 script.py       # a host program, $PWD at /projects/<name>
+app-sandbox exec -m ~/Videos --wayland --gpu --audio mpv /projects/Videos/x.mkv
 ```
 
-**`sandbox <app> --help` lists every option and environment variable.** The shared flags
+**`app-sandbox <app> --help` lists every option and environment variable.** The shared flags
 (`--profile`, `--net`, `--bridge`, `--no-bridge`, `--no-ip-check`, `--rebind`, `-e`, `--image`,
-`--build`, `--no-run`, `--docker-arg`, `--list-profiles`) are top-level, `sandbox [flags] <app>
+`--build`, `--no-run`, `--docker-arg`, `--list-profiles`) are top-level, `app-sandbox [flags] <app>
 [app flags] [args...]`, and are accepted after the app's name too. This README covers what they add
 up to.
 
@@ -94,7 +94,7 @@ city apply to all of them, while each app keeps its own data.
   profile is also refused when no city was checked, except under `--net none`.
 - Started on a terminal without `--profile`, an app asks which profile to use, and offers to create
   one: pick a bridge, and type the allowed exits or have them discovered from that bridge.
-- `sandbox --list-profiles` shows every name with its bridge, city and apps.
+- `app-sandbox --list-profiles` shows every name with its bridge, city and apps.
 
 A profile's `.conf` makes `--profile` the only argument a run needs:
 
@@ -162,12 +162,12 @@ None of this stops exfiltration — a container with a network has `curl`. Use `
 ### Repo instances
 
 ```sh
-sandbox claude-code git@github.com:me/app.git          # clone -> /projects/app
-sandbox claude-code git@github.com:me/app.git fix-42   # a second instance of the same repo
-sandbox claude-code fix-42 --resume                    # re-enter: same tree, same conversation
-sandbox claude-code --pull fix-42                      # fast-forward first (refuses anything else)
-sandbox claude-code --list-instances
-sandbox claude-code --rm-instance fix-42               # refuses unpushed work without --force
+app-sandbox claude-code git@github.com:me/app.git      # clone -> /projects/app
+app-sandbox claude-code git@github.com:me/app.git fix-42  # a second instance of the same repo
+app-sandbox claude-code fix-42 --resume                # re-enter: same tree, same conversation
+app-sandbox claude-code --pull fix-42                  # fast-forward first (refuses anything else)
+app-sandbox claude-code --list-instances
+app-sandbox claude-code --rm-instance fix-42           # refuses unpushed work without --force
 ```
 
 Instances live in `~/.local/share/app-sandbox/instances/<id>` and outlive every container. Cloning
