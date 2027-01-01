@@ -18,7 +18,7 @@ import (
 )
 
 type sshSetup struct {
-	hosts   []string // every listed host, once
+	hosts   []string // every listed host and the jump hosts they need, once
 	idHosts []string // the hosts that got identities
 	idPaths []string // the identity files loaded into the dedicated agent
 }
@@ -27,7 +27,12 @@ type sshSetup struct {
 type sshHost struct {
 	hostName, user, port string
 	identities           []string // canonical paths of identity files that exist
+	jumps                []string // ProxyJump entries, [user@]host[:port], in order
 }
+
+// jumpEntry is one ProxyJump hop as `ssh -G` prints it (URIs already folded to this form). Only
+// the host part is captured: it gets a stanza of its own, the user and port override that.
+var jumpEntry = regexp.MustCompile(`^(?:[A-Za-z0-9._-]+@)?([A-Za-z0-9][A-Za-z0-9._-]*)(?::[0-9]+)?$`)
 
 func resolveSSHHost(h string) (sshHost, error) {
 	out, err := exec.Command("ssh", "-G", h).Output()
@@ -53,11 +58,15 @@ func parseSSHG(h, out string) sshHost {
 		case "identityfile":
 			f := launcher.ExpandTilde(v)
 			if isFile(f) {
-				if p, err := launcher.Canonical(f); err == nil {
+				if p, err := launcher.Canonical(f); err == nil && !slices.Contains(s.identities, p) {
 					s.identities = append(s.identities, p)
 				}
 			}
-		case "proxyjump", "proxycommand":
+		case "proxyjump":
+			if v != "none" {
+				s.jumps = strings.Split(v, ",")
+			}
+		case "proxycommand":
 			if v != "none" {
 				msg.Warn("--ssh-hosts: %s uses %s, which does not exist in the sandbox — ignored", h, k)
 			}
@@ -70,7 +79,9 @@ var agentPID = regexp.MustCompile(`(?m)^SSH_AGENT_PID=([0-9]+);`)
 
 // setupSSHHosts makes the listed hosts usable in here. ~/.ssh/config is still not mounted — a
 // minimal one is generated from what `ssh -G` resolves on the host, so aliases and per-host users
-// and ports carry over without ProxyJump hosts or key paths that mean nothing in the container.
+// and ports carry over without key paths that mean nothing in the container. A host's ProxyJump is
+// passed through, and each jump host is set up as if it had been listed too, recursively — so the
+// hops resolve in the container the way they do on the host, with their own keys in the agent.
 //
 // Identity files are the sensitive part. They are loaded into a dedicated agent started here,
 // holding only the keys of the listed hosts; its socket is what gets forwarded. The private keys
@@ -129,7 +140,9 @@ func (a *App) setupSSHHosts(r *launcher.Run) (sshSetup, error) {
 	keyIndex := map[string]int{}
 	h0 := os.Getenv("HOME")
 
-	for _, h := range a.sshHosts {
+	queue := slices.Clone(a.sshHosts)
+	for i := 0; i < len(queue); i++ {
+		h := queue[i]
 		if slices.Contains(s.hosts, h) {
 			continue
 		}
@@ -155,6 +168,16 @@ func (a *App) setupSSHHosts(r *launcher.Run) (sshSetup, error) {
 		}
 		if res.port != "" {
 			fmt.Fprintf(&b, "  Port %s\n", res.port)
+		}
+		if len(res.jumps) > 0 {
+			for _, j := range res.jumps {
+				m := jumpEntry.FindStringSubmatch(j)
+				if m == nil {
+					return s, fmt.Errorf("--ssh-hosts: %s jumps through %q, which is not a usable [user@]host[:port]", h, j)
+				}
+				queue = append(queue, m[1])
+			}
+			fmt.Fprintf(&b, "  ProxyJump %s\n", strings.Join(res.jumps, ","))
 		}
 		b.WriteString("  StrictHostKeyChecking yes\n")
 		if len(res.identities) > 0 {

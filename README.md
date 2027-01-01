@@ -138,7 +138,7 @@ When the sandbox does need a remote:
 |---|---|
 | `--git` | The ssh agent (plus the netrc below, if present). Fetch *and* push: an agent can't tell them apart. |
 | `--git-ro[=FILE]` | A netrc with a token *you scoped to reads on the forge*. Fetch, `go mod download` and `uv sync` work; push gets a 403. |
-| `--ssh-hosts H,...` | A generated ssh config for just those hosts, and an agent holding just their keys. |
+| `--ssh-hosts H,...` | A generated ssh config for just those hosts (and their ProxyJump hosts), and an agent holding just their keys. |
 
 For `--git-ro`, put the token in `~/.config/app-sandbox/netrc`, mode 600:
 

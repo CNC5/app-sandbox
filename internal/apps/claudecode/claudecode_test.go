@@ -83,9 +83,20 @@ func TestParseSSHG(t *testing.T) {
 	dir := t.TempDir()
 	key := filepath.Join(dir, "id_ed25519")
 	os.WriteFile(key, nil, 0o600)
-	s := parseSSHG("h", "user git\nhostname h.example\nport 2222\nidentityfile "+key+"\nidentityfile "+dir+"/missing\nproxyjump none\n")
+	s := parseSSHG("h", "user git\nhostname h.example\nport 2222\nidentityfile "+key+"\nidentityfile "+dir+"/missing\nidentityfile "+key+"\nproxyjump none\n")
 	if s.hostName != "h.example" || s.user != "git" || s.port != "2222" || !slices.Equal(s.identities, []string{key}) {
 		t.Errorf("parseSSHG = %+v", s)
+	}
+	if s.jumps != nil {
+		t.Errorf("proxyjump none: jumps = %q", s.jumps)
+	}
+	if j := parseSSHG("h", "hostname h.example\nproxyjump alice@bastion:2222,b2\n").jumps; !slices.Equal(j, []string{"alice@bastion:2222", "b2"}) {
+		t.Errorf("jumps = %q", j)
+	}
+	for e, want := range map[string]string{"bastion": "bastion", "alice@b.example:2222": "b.example", "[::1]:22": "", "b;x": ""} {
+		if m := jumpEntry.FindStringSubmatch(e); (m == nil && want != "") || (m != nil && m[1] != want) {
+			t.Errorf("jumpEntry(%q) = %q, want host %q", e, m, want)
+		}
 	}
 }
 
